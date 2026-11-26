@@ -4,8 +4,8 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ColorWell } from '@/components/controls/ColorWell'
-import { call } from '@/lib/backend'
-import { hexToRgba } from '@/lib/store'
+import { toRgba } from '@/lib/color'
+import { execute } from '@/lib/queries'
 import { commands, type ProjectId } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
@@ -54,10 +54,10 @@ export function NormalizeInkDialog({
         : {
             black_max: max,
             white_min: min,
-            black: hexToRgba(black),
-            white: hexToRgba(white),
+            black: toRgba(black),
+            white: toRgba(white),
           }
-      setChanged(await call(commands.normalizeInk, project, settings))
+      setChanged(await execute(commands.normalizeInk, project, settings))
     } finally {
       setBusy(false)
     }

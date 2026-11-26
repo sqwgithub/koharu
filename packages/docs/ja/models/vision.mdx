@@ -1,26 +1,25 @@
 ---
 title: '画像処理モデル'
 description: '検出、OCR、画像再構成のモデルを選びます。'
-icon: 'eye'
 ---
 
 **設定 → パイプライン**を開き、工程ごとにモデルを選びます。どのモデルも自分のマシンで動き、どれを選んでも[ワークフロー](/ja/guides/processing)は変わりません。
 
 ## 検出
 
-RF-DETR のセグメンテーションモデルである **Koharu Layout HighRes** は、コマ、吹き出し、テキスト、擬音を見つけ、各テキストブロックのマスクと読み順を決めます。
+RF-DETR のセグメンテーションモデルである **Koharu Layout HighRes** は、コマ、吹き出し、テキスト、擬音を見つけ、各テキストブロックのマスクと読み順を決めます。[検出と OCR](/ja/how-it-works/detection)を参照してください。
 
 テキスト、擬音、吹き出し、コマのしきい値は、各クラスに必要な確信度を決めます。空欄ならモデル自身の値を使います。しきい値を下げると不確かな領域も残り、誤検出が増えることがあります。代表的なページを何枚か比べてから変更し、そのページで検出をやり直してください。
 
 ## OCR
 
-| モデル                                                                           | 読み取り対象                     |
-| -------------------------------------------------------------------------------- | -------------------------------- |
-| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | 日本語のマンガのテキスト（既定） |
-| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | 日本語のマンガのテキスト         |
-| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | 日本語、中国語、韓国語、英語     |
+| モデル                                                                           | 読み取り対象                         |
+| -------------------------------------------------------------------------------- | ------------------------------------ |
+| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | 日本語のマンガのテキスト             |
+| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | 日本語のマンガのテキスト             |
+| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | 日本語、中国語、韓国語、英語（既定） |
 
-Manga OCR AR のライセンスは CC BY-NC-SA 4.0 のため、既定のまま使う場合は非商用利用に限られます。各モデルのライセンスはモデルカードで確認してください。
+Manga OCR AR のライセンスは CC BY-NC-SA 4.0 のため、選んだ場合は非商用利用に限られます。各モデルのライセンスはモデルカードで確認してください。
 
 <Note>
   OCR

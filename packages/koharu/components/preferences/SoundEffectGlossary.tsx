@@ -4,8 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { call } from '@/lib/backend'
-import { glossaryKey } from '@/lib/queries'
+import { execute, glossaryKey } from '@/lib/queries'
 import { commands } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Input } from '@koharu/ui/components/input'
@@ -23,7 +22,7 @@ export function SoundEffectGlossary() {
   const [busy, setBusy] = useState(false)
   const query = useQuery({
     queryKey: [...glossaryKey, 'global-sfx'],
-    queryFn: () => call(commands.getSfxGlossary),
+    queryFn: commands.getSfxGlossary,
   })
   const rows = Object.entries(query.data?.languages ?? {}).flatMap(([pair, entries]) =>
     Object.entries(entries)
@@ -34,7 +33,7 @@ export function SoundEffectGlossary() {
     if (!editing || busy) return
     setBusy(true)
     try {
-      await call(commands.editSfxTerm, editing.pair, editing.source, editing.previous, value)
+      await execute(commands.editSfxTerm, editing.pair, editing.source, editing.previous, value)
       setEditing(null)
     } finally {
       await query.refetch()

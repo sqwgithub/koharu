@@ -37,7 +37,8 @@ pub(crate) async fn selection(
     let model = config.recognizer.model.to_string();
     let text = texts.into_iter().next().expect("one crop was recognized");
     member
-        .apply(Stage::Recognize, move |project| {
+        .apply(Stage::Recognize, move |session| {
+            let project = session.project();
             let page = project.page(page_id)?;
             if text.trim().is_empty() || page.background.map(|scan| scan.file) != background {
                 return Ok(Vec::new());

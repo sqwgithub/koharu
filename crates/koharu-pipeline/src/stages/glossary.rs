@@ -306,13 +306,14 @@ async fn analyze_pages(
     let complete = failure.is_none();
     let target = config.translator.target.clone();
     member
-        .apply(Stage::Glossary, move |project| {
-            if included(project, &pages) != original_pages {
+        .apply(Stage::Glossary, move |session| {
+            let project = session.project();
+            if included(&project, &pages) != original_pages {
                 return Err(SelectionChanged.into());
             }
             ensure!(
                 crate::resume::glossary_input(
-                    &crate::resume::glossary_lines(project, &pages)?,
+                    &crate::resume::glossary_lines(&project, &pages)?,
                     &target
                 ) == input,
                 "the original text changed during terminology analysis"

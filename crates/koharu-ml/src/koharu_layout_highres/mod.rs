@@ -2,7 +2,7 @@
 //! page's text, onomatopoeia, speech bubbles, and panels.
 //!
 //! Checkpoint:
-//! https://huggingface.co/mayocream/koharu-layout-highres/tree/53fef6f1301f4cbd8324ddc24f554b3767fc9e45
+//! https://huggingface.co/mayocream/koharu-layout-highres/tree/68077eb09401a46e548190ff2786bd405113ea8b
 //! Upstream:
 //! https://github.com/roboflow/rf-detr/tree/4ab7c18729de9d02ffd0495795d0831b5630f01b
 
@@ -11,6 +11,7 @@ mod layout;
 mod measure;
 mod model;
 mod order;
+mod outlined;
 mod processor;
 mod recovery;
 mod rooms;
@@ -18,7 +19,7 @@ mod suppress;
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, RgbImage};
-use koharu_runtime::Repository;
+use koharu_runtime::{Library, Repository, Turn};
 use koharu_torch::Device;
 use rayon::prelude::*;
 
@@ -26,7 +27,7 @@ pub use self::{
     layout::{Bubble, Kind, Layout, Lettering, Panel},
     measure::{Outline, Typography},
     processor::Mask,
-    rooms::rooms,
+    rooms::{rooms, straddles},
 };
 
 use self::{
@@ -37,7 +38,7 @@ use self::{
 
 const REPOSITORY: Repository = Repository::model(
     "mayocream/koharu-layout-highres",
-    "53fef6f1301f4cbd8324ddc24f554b3767fc9e45",
+    "68077eb09401a46e548190ff2786bd405113ea8b",
 );
 
 /// The lowest confidence an onomatopoeia detection keeps by default. The
@@ -74,7 +75,7 @@ pub struct KoharuLayoutHighres {
 
 impl KoharuLayoutHighres {
     pub async fn load(device: &crate::Device) -> Result<Self> {
-        let (device, kind) = crate::backend::torch(device);
+        let (device, kind) = crate::torch::device(device);
         let [config, weights] = REPOSITORY
             .resolve(["config.json", "model.safetensors"])
             .await
@@ -82,6 +83,7 @@ impl KoharuLayoutHighres {
         let config: Config = serde_json::from_slice(&fs_err::read(&config)?)?;
         let processor = ImageProcessor::new(&config)?;
 
+        let _turn = Turn::take(Library::Torch);
         let mut model = Model::new(device, kind)?;
         model.load(&weights)?;
         Ok(Self {
@@ -105,7 +107,7 @@ impl KoharuLayoutHighres {
             bubble: options.bubble.unwrap_or(self.thresholds.bubble),
             panel: options.panel.unwrap_or(self.thresholds.panel),
         };
-        let mut detections = koharu_torch::inference_mode(|| {
+        let mut detections = crate::torch::inference(|| {
             let pixel_values = self.processor.preprocess(image, self.device)?;
             let output = self.model.forward(&pixel_values)?;
             self.processor

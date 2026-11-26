@@ -1,26 +1,25 @@
 ---
 title: '视觉与图像修复模型'
 description: '选择检测、OCR 和画面重建模型。'
-icon: 'eye'
 ---
 
 打开**设置 → 流水线**，为每个阶段选择模型。所有模型都在你的设备上运行；无论选择哪个，[工作流](/zh/guides/processing)都保持不变。
 
 ## 检测
 
-**Koharu Layout HighRes** 是一个 RF-DETR 分割模型，可找出分格、对白框、文字和拟声词，并为每个文本块确定蒙版和阅读顺序。
+**Koharu Layout HighRes** 是一个 RF-DETR 分割模型，可找出分格、对白框、文字和拟声词，并为每个文本块确定蒙版和阅读顺序。参见[检测与 OCR](/zh/how-it-works/detection)。
 
 文本、拟声词、气泡和分格阈值决定各类别所需的置信度；留空时使用模型自身的值。降低阈值会保留更多不确定区域，也可能增加误检。修改前请比较多张有代表性的页面，然后对这些页面重新运行检测。
 
 ## OCR
 
-| 模型                                                                             | 识别内容               |
-| -------------------------------------------------------------------------------- | ---------------------- |
-| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | 日文漫画文字（默认）   |
-| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | 日文漫画文字           |
-| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | 日文、中文、韩文和英文 |
+| 模型                                                                             | 识别内容                       |
+| -------------------------------------------------------------------------------- | ------------------------------ |
+| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | 日文漫画文字                   |
+| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | 日文漫画文字                   |
+| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | 日文、中文、韩文和英文（默认） |
 
-Manga OCR AR 采用 CC BY-NC-SA 4.0 许可，因此保持默认设置时只能用于非商业用途。各模型的许可请查看其模型卡。
+Manga OCR AR 采用 CC BY-NC-SA 4.0 许可，因此选用它时只能用于非商业用途。各模型的许可请查看其模型卡。
 
 <Note>
   OCR 读取已检测的文本块。文字缺失时请先检查检测结果：更换识别模型无法找回从未被检测到的文本块。

@@ -28,7 +28,7 @@ use crate::{
 /// on it, so opening refuses any other database before reading its rows.
 const APPLICATION_ID: i32 = 0x4B48_5255;
 /// The format version this build writes.
-const VERSION: Version = Version::new(1, 6, 0);
+const VERSION: Version = Version::new(1, 7, 0);
 const HAS_SUGGESTION_REVIEWS: Version = Version::new(1, 5, 0);
 const SUGGESTION_REVIEWS_TABLE: &str = "CREATE TABLE IF NOT EXISTS suggestion_reviews(id INTEGER PRIMARY KEY CHECK(id = 1), reviews TEXT NOT NULL) STRICT";
 const HAS_PROJECT_DATA: Version = Version::new(1, 1, 0);
@@ -329,7 +329,19 @@ fn load(conn: &Connection) -> Result<Project> {
     }
     let mut project = Project::new(row.id);
     project.order = row.pages;
-    if stored >= HAS_PROJECT_DATA {
+    // Both builds wrote 1.1.0: upstream added ruby and the fork added two tables.
+    // One table on its own would be an incomplete fork file.
+    let has_project_data = if stored == HAS_PROJECT_DATA {
+        let tables: u32 = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('glossary', 'external_images')",
+            [],
+            |row| row.get(0),
+        )?;
+        tables != 0
+    } else {
+        stored > HAS_PROJECT_DATA
+    };
+    if has_project_data {
         let entries: Option<String> = conn
             .query_row("SELECT entries FROM glossary WHERE id = 1", [], |row| {
                 row.get(0)

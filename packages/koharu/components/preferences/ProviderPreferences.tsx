@@ -1,40 +1,41 @@
 'use client'
 
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { Eraser } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { vendorName } from '@/components/preferences/models'
 import {
+  NumberField,
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import { call, dispatch, refreshModels } from '@/lib/backend'
-import { queryClient } from '@/lib/queries'
+import { modelsKey, refresh, send } from '@/lib/queries'
+import { vendorName, vendorTraits } from '@/lib/vendors'
 import {
   Channel,
   commands,
+  type Endpoint,
   type Providers,
   type SignInPrompt,
   type Vendor,
 } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Input } from '@koharu/ui/components/input'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
 const vendorsKey = ['vendors'] as const
 
 /** Lists the vendors and models again after a key or a sign-in changed. */
-async function vendorsChanged() {
-  await queryClient.invalidateQueries({ queryKey: vendorsKey })
-  await refreshModels(true)
+function vendorsChanged() {
+  return refresh(vendorsKey, modelsKey)
 }
 
 /** Each vendor's API key, or its sign-in for one the user signs in to with their plan, kept in
  * the OS credential store and saved apart from `config.toml`, and the `[providers]` base URL for a
- * vendor whose server the user names. */
+ * vendor whose server the user names, with the context window of a server that doesn't say. */
 export function ProviderPreferences({
   value,
   onChange,
@@ -43,10 +44,17 @@ export function ProviderPreferences({
   onChange: (value: Providers) => void
 }) {
   const { t } = useTranslation()
-  const vendors = useQuery({
-    queryKey: vendorsKey,
-    queryFn: () => call(commands.listVendors),
-  })
+  const vendors = useQuery({ queryKey: vendorsKey, queryFn: () => commands.listVendors() })
+  /** `vendor`'s endpoint with `patch` merged in; an endpoint with nothing left set goes. */
+  const update = (vendor: string, patch: Endpoint) => {
+    const endpoint: Endpoint = { ...value[vendor], ...patch }
+    if (!endpoint.base_url) delete endpoint.base_url
+    if (!endpoint.context_window) delete endpoint.context_window
+    const next = { ...value }
+    if (Object.keys(endpoint).length > 0) next[vendor] = endpoint
+    else delete next[vendor]
+    onChange(next)
+  }
   return (
     <PreferencePage
       title={t('settings.providers.title')}
@@ -56,24 +64,35 @@ export function ProviderPreferences({
         title={t('settings.providers.connections')}
         description={t('settings.providers.connectionsDescription')}
       >
-        {(vendors.data ?? []).map((vendor) => (
-          <PreferenceRow key={vendor.name} title={vendorName(vendor.name, t)} align='start'>
-            <div className='grid gap-2'>
-              {vendor.signs_in ? <SignInField vendor={vendor} /> : <KeyField vendor={vendor} />}
-              {vendor.server && (
-                <BaseUrlField
-                  value={value[vendor.name]?.base_url ?? ''}
-                  onChange={(base_url) => {
-                    const next = { ...value }
-                    if (base_url) next[vendor.name] = { base_url }
-                    else delete next[vendor.name]
-                    onChange(next)
-                  }}
-                />
-              )}
-            </div>
-          </PreferenceRow>
-        ))}
+        {(vendors.data ?? []).map((vendor) => {
+          const traits = vendorTraits[vendor.name] ?? {}
+          return (
+            <PreferenceRow key={vendor.name} title={vendorName(vendor.name, t)} align='start'>
+              <div className='grid gap-2'>
+                {traits.signsIn ? <SignInField vendor={vendor} /> : <KeyField vendor={vendor} />}
+                {traits.server && (
+                  <BaseUrlField
+                    value={value[vendor.name]?.base_url ?? ''}
+                    onChange={(base_url) => update(vendor.name, { base_url })}
+                  />
+                )}
+                {/* The context window, in tokens, the server runs its models with, such as
+                    llama.cpp's `--ctx-size`; nothing while the server's is unknown. */}
+                {traits.contextWindow && (
+                  <NumberField
+                    label={t('settings.providers.contextWindow')}
+                    value={value[vendor.name]?.context_window ?? null}
+                    min={1}
+                    max={2 ** 32 - 1}
+                    step={1}
+                    integer
+                    onChange={(context_window) => update(vendor.name, { context_window })}
+                  />
+                )}
+              </div>
+            </PreferenceRow>
+          )
+        })}
       </PreferenceSection>
     </PreferencePage>
   )
@@ -86,13 +105,13 @@ function KeyField({ vendor }: { vendor: Vendor }) {
   const [draft, setDraft] = useState('')
   const name = vendorName(vendor.name, t)
 
-  const store = (key: string | null) =>
-    void call(commands.setApiKey, vendor.name, key)
-      .then(async () => {
-        setDraft('')
-        await vendorsChanged()
-      })
-      .catch(() => undefined)
+  const store = useMutation({
+    mutationFn: (key: string | null) => commands.setApiKey(vendor.name, key),
+    onSuccess: async () => {
+      setDraft('')
+      await vendorsChanged()
+    },
+  })
 
   return (
     <div className='grid gap-1'>
@@ -115,21 +134,30 @@ function KeyField({ vendor }: { vendor: Vendor }) {
           }
           className='h-8 min-w-0 flex-1 text-[12px] [-webkit-text-security:disc] [&::placeholder]:[-webkit-text-security:none]'
           onChange={(event) => setDraft(event.currentTarget.value)}
-          onBlur={() => draft && store(draft)}
+          onBlur={() => draft && store.mutate(draft)}
           onKeyDown={(event) => {
             if (event.key === 'Enter') event.currentTarget.blur()
           }}
         />
         {vendor.connected && (
-          <Button
-            type='button'
-            variant='outline'
-            size='icon'
-            aria-label={t('settings.providers.clearCredential', { provider: name })}
-            onClick={() => store(null)}
-          >
-            <Eraser />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  variant='destructive'
+                  size='icon'
+                  aria-label={t('settings.providers.clearCredential', { provider: name })}
+                  onClick={() => store.mutate(null)}
+                />
+              }
+            >
+              <Eraser />
+            </TooltipTrigger>
+            <TooltipContent>
+              {t('settings.providers.clearCredential', { provider: name })}
+            </TooltipContent>
+          </Tooltip>
         )}
       </div>
     </div>
@@ -140,39 +168,31 @@ function KeyField({ vendor }: { vendor: Vendor }) {
  * the sign-in waits on, or signs out. The browser opens on the page unless the sign-in opened it. */
 function SignInField({ vendor }: { vendor: Vendor }) {
   const { t } = useTranslation()
-  const [waiting, setWaiting] = useState(false)
   const [prompt, setPrompt] = useState<SignInPrompt | null>(null)
   const name = vendorName(vendor.name, t)
-
-  const signIn = async () => {
-    setWaiting(true)
-    const channel = new Channel<SignInPrompt>()
-    channel.onmessage = (asked) => {
-      setPrompt(asked)
-      if (!asked.opened) void openUrl(asked.url).catch(() => undefined)
-    }
-    try {
-      await call(commands.signIn, vendor.name, channel)
-      await vendorsChanged()
-    } catch {
-      // `call` reports the failure.
-    } finally {
-      setWaiting(false)
-      setPrompt(null)
-    }
-  }
-
-  const signOut = () =>
-    void call(commands.signOut, vendor.name)
-      .then(vendorsChanged)
-      .catch(() => undefined)
+  const signIn = useMutation({
+    mutationFn: () => {
+      const channel = new Channel<SignInPrompt>()
+      channel.onmessage = (asked) => {
+        setPrompt(asked)
+        if (!asked.opened) void openUrl(asked.url).catch(() => undefined)
+      }
+      return commands.signIn(vendor.name, channel)
+    },
+    onSuccess: vendorsChanged,
+    onSettled: () => setPrompt(null),
+  })
+  const signOut = useMutation({
+    mutationFn: () => commands.signOut(vendor.name),
+    onSuccess: vendorsChanged,
+  })
 
   return (
     <div className='grid gap-1'>
       <span className='text-[10px] text-muted-foreground'>
         {t('settings.providers.subscription')}
       </span>
-      {waiting ? (
+      {signIn.isPending ? (
         <div className='grid gap-2 rounded-md border bg-muted/40 p-2.5'>
           {prompt?.code && (
             <p className='font-mono text-base font-semibold tracking-[0.18em] select-text'>
@@ -201,7 +221,7 @@ function SignInField({ vendor }: { vendor: Vendor }) {
               type='button'
               variant='ghost'
               size='sm'
-              onClick={() => dispatch(commands.stopSignIn)}
+              onClick={() => send(commands.stopSignIn)}
             >
               {t('common.cancel')}
             </Button>
@@ -210,7 +230,7 @@ function SignInField({ vendor }: { vendor: Vendor }) {
       ) : (
         <Button
           type='button'
-          variant='outline'
+          variant={vendor.connected ? 'destructive' : 'outline'}
           size='sm'
           className='justify-self-start'
           aria-label={
@@ -218,7 +238,7 @@ function SignInField({ vendor }: { vendor: Vendor }) {
               ? t('settings.providers.signOutLabel', { provider: name })
               : t('settings.providers.signInLabel', { provider: name })
           }
-          onClick={vendor.connected ? signOut : () => void signIn()}
+          onClick={() => (vendor.connected ? signOut.mutate() : signIn.mutate())}
         >
           {vendor.connected ? t('settings.providers.signOut') : t('settings.providers.signIn')}
         </Button>
@@ -228,10 +248,15 @@ function SignInField({ vendor }: { vendor: Vendor }) {
 }
 
 /** A base URL, which reaches the preferences when the field loses the focus holding a URL, or
- * nothing for the vendor's own server. */
+ * nothing for the vendor's own server, and shows what they then hold. */
 function BaseUrlField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const { t } = useTranslation()
   const [draft, setDraft] = useState(value)
+
+  useEffect(() => {
+    setDraft(value)
+  }, [value])
+
   const valid = draft === '' || URL.canParse(draft)
   return (
     <label className='grid gap-1 text-[10px] text-muted-foreground'>

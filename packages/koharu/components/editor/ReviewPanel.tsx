@@ -5,9 +5,9 @@ import { ArrowUpRight } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { call } from '@/lib/backend'
-import { glossaryKey, refresh, useProject } from '@/lib/queries'
-import { rgbaToHex, useKoharuStore } from '@/lib/store'
+import { toHex } from '@/lib/color'
+import { execute, glossaryKey, refresh, useProject } from '@/lib/queries'
+import { useKoharuStore } from '@/lib/store'
 import {
   commands,
   type InkChoice,
@@ -22,18 +22,18 @@ import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Textarea } from '@koharu/ui/components/textarea'
 
 export async function showEvidence({ page, layer }: Pick<TermLocation, 'page' | 'layer'>) {
-  await call(commands.show, page)
+  await execute(commands.show, page, null)
   const { selectPages, selectLayers } = useKoharuStore.getState()
   selectPages([page])
   selectLayers([layer])
-  await call(commands.select, [layer])
+  await execute(commands.select, [layer])
 }
 
 export function ReviewPanel({ project }: { project: ProjectId }) {
   const { t } = useTranslation()
   const { data } = useQuery({
     queryKey: [...glossaryKey, project],
-    queryFn: () => call(commands.getGlossary),
+    queryFn: commands.getGlossary,
   })
   const [edits, setEdits] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
@@ -52,7 +52,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
   const resolveInk = async (ink: InkSuggestion, choice: InkChoice) => {
     setBusy(true)
     try {
-      await call(commands.resolveInk, project, ink, choice)
+      await execute(commands.resolveInk, project, ink, choice)
       await refresh(glossaryKey)
     } finally {
       setBusy(false)
@@ -60,8 +60,8 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
   }
   const hiddenInks = visibleInks.filter((ink) => ink.hidden)
   const inkRow = (ink: InkSuggestion) => {
-    const color = rgbaToHex(ink.detected)
-    const current = ink.translation_fill && rgbaToHex(ink.translation_fill)
+    const color = toHex(ink.detected)
+    const current = ink.translation_fill && toHex(ink.translation_fill)
     return (
       <article key={ink.location.layer} className='space-y-2 border-b py-2'>
         <button
@@ -117,7 +117,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
           candidate: null,
           confirmOnly: false,
           resolve: (translation: string | null) =>
-            call(commands.edit, {
+            execute(commands.edit, {
               label: 'edit_glossary',
               ops: [{ op: 'resolve_glossary_term', project, candidate: entry, translation }],
             }),
@@ -137,7 +137,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
       candidate: suggestion,
       confirmOnly: false,
       resolve: (value: string | null) =>
-        call(commands.resolveCandidateReview, project, suggestion, value),
+        execute(commands.resolveCandidateReview, project, suggestion, value),
     })),
     ...data.uncertainties.map((suggestion) => ({
       id: JSON.stringify([
@@ -155,7 +155,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
       candidate: null,
       confirmOnly: true,
       resolve: (value: string | null) =>
-        call(commands.resolveUncertainty, project, suggestion, value ?? suggestion.translation),
+        execute(commands.resolveUncertainty, project, suggestion, value ?? suggestion.translation),
     })),
     ...data.suggestions.map((suggestion) => ({
       id: JSON.stringify(['alias', suggestion.source, suggestion.canonical]),
@@ -166,7 +166,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
       previous: '',
       candidate: null,
       confirmOnly: false,
-      resolve: (value: string | null) => call(commands.resolveAlias, project, suggestion, value),
+      resolve: (value: string | null) => execute(commands.resolveAlias, project, suggestion, value),
     })),
     ...data.corrections.map((correction) => ({
       id: JSON.stringify([
@@ -183,7 +183,7 @@ export function ReviewPanel({ project }: { project: ProjectId }) {
       candidate: null,
       confirmOnly: false,
       resolve: (value: string | null) =>
-        call(commands.resolveTranslation, project, correction, value),
+        execute(commands.resolveTranslation, project, correction, value),
     })),
   ]
 

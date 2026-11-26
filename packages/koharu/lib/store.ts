@@ -1,15 +1,14 @@
 'use client'
 
 import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
 
 import type {
   Bounds,
   LayerId,
-  Model,
+  Loading,
   PageId,
   PipelineEvent,
-  Preferences,
-  Rgba,
   RunId,
   Size,
   Stage,
@@ -17,7 +16,6 @@ import type {
   Transfer,
   Typed,
 } from '@koharu/ipc/protocol'
-import { toast } from '@koharu/ui/components/toast'
 
 export type CanvasTool = Tool
 export const MIN_BRUSH_DIAMETER = 1
@@ -25,22 +23,6 @@ export function maxBrushDiameter(size: Size): number {
   // Assume that for all sizes below 2048 width, 128 is sufficient.
   // For anything above, scale by percentage greater than 2048 width.
   return Math.round(Math.max(size.width / 2048, 1.0) * 128)
-}
-
-/** Each tool's key, Photoshop's for its counterpart: the Move tool's V, the Direct Selection
- * tool's A, the Type tool's T, the Brush's B, the Eraser's E, the Eyedropper's I, the Remove
- * tool's J, and the Hand's H. */
-export const toolKeys: Record<CanvasTool, string> = {
-  select: 'v',
-  direct_select: 'a',
-  marquee: 'm',
-  lasso: 'l',
-  text: 't',
-  draw: 'b',
-  eraser: 'e',
-  color_picker: 'i',
-  remove: 'j',
-  pan: 'h',
 }
 
 export interface CanvasBrush {
@@ -84,12 +66,12 @@ export interface Job {
   > | null
   error: string | null
   fastSfx?: { completed: number; total: number } | null
+  /** The pages a stage failed on. */
+  failed: PageId[]
 }
 
 interface KoharuStore {
   initialized: boolean
-  preferences: Preferences | null
-  models: Model[]
   jobs: Record<string, Job>
   downloads: Record<string, Transfer>
   camera: Camera
@@ -115,15 +97,26 @@ interface KoharuStore {
   processingScope: PipelineScope
   processingStages: Stage[]
   settingsOpen: boolean
+  /** Whether the canvas shows the page's scan alone. */
+  original: boolean
   /** Whether the History window shows over the canvas. */
   historyOpen: boolean
+  /** Whether the start view shows the gallery, not the projects. */
+  galleryOpen: boolean
+  /** Whether the main window reads the open project, not edits it. */
+  reading: boolean
+  /** How far an extension's chapter loading into the open project went. */
+  loading: Loading | null
   selectPages: (pages: PageId[]) => void
   showPanel: (panel: Panel) => void
   setStoryHover: (layer: LayerId | null) => void
   setProcessingScope: (scope: PipelineScope) => void
   setProcessingStages: (stages: Stage[]) => void
   setSettingsOpen: (open: boolean) => void
+  setOriginal: (original: boolean) => void
   setHistoryOpen: (open: boolean) => void
+  setGalleryOpen: (open: boolean) => void
+  setReading: (reading: boolean) => void
   selectLayers: (layers: LayerId[]) => void
   setTool: (tool: CanvasTool) => void
   setBrush: (brush: CanvasBrush) => void
@@ -131,51 +124,72 @@ interface KoharuStore {
   dismissDownload: (id: number) => void
 }
 
-export const useKoharuStore = create<KoharuStore>()((set) => ({
-  initialized: false,
-  preferences: null,
-  models: [],
-  jobs: {},
-  downloads: {},
-  camera: { zoom: 1, x: 0, y: 0 },
-  selectionBounds: null,
-  area: null,
-  typing: null,
-  picked: null,
-  selectedLayers: [],
-  canvasSelection: [],
-  selectedPages: [],
-  tool: 'select',
-  brush: { diameter: 48, color: '#FFFFFF' },
-  panel: 'layers',
-  storyHover: null,
-  processingScope: 'project',
-  processingStages: pipelineStages.filter((stage) => stage !== 'glossary'),
-  settingsOpen: false,
-  historyOpen: false,
-  selectPages: (selectedPages) => set({ selectedPages: [...new Set(selectedPages)] }),
-  showPanel: (panel) => set({ panel, storyHover: null }),
-  setStoryHover: (storyHover) => set({ storyHover }),
-  setProcessingScope: (processingScope) => set({ processingScope }),
-  setProcessingStages: (processingStages) => set({ processingStages }),
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
-  setHistoryOpen: (historyOpen) => set({ historyOpen }),
-  selectLayers: (selectedLayers) => set({ selectedLayers: [...new Set(selectedLayers)] }),
-  setTool: (tool) => set({ tool }),
-  setBrush: (brush) => set({ brush }),
-  dismissJob: (id) =>
-    set((state) => {
-      const jobs = { ...state.jobs }
-      delete jobs[id]
-      return { jobs }
+export const useKoharuStore = create<KoharuStore>()(
+  persist(
+    (set) => ({
+      initialized: false,
+      jobs: {},
+      downloads: {},
+      camera: { zoom: 1, x: 0, y: 0 },
+      selectionBounds: null,
+      area: null,
+      typing: null,
+      picked: null,
+      selectedLayers: [],
+      canvasSelection: [],
+      selectedPages: [],
+      tool: 'select',
+      brush: { diameter: 48, color: '#FFFFFF' },
+      panel: 'layers',
+      storyHover: null,
+      processingScope: 'project',
+      processingStages: pipelineStages.filter((stage) => stage !== 'glossary'),
+      settingsOpen: false,
+      original: false,
+      historyOpen: false,
+      galleryOpen: false,
+      reading: false,
+      loading: null,
+      selectPages: (selectedPages) => set({ selectedPages: [...new Set(selectedPages)] }),
+      showPanel: (panel) => set({ panel, storyHover: null }),
+      setStoryHover: (storyHover) => set({ storyHover }),
+      setProcessingScope: (processingScope) => set({ processingScope }),
+      setProcessingStages: (processingStages) => set({ processingStages }),
+      setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+      setOriginal: (original) => set({ original }),
+      setHistoryOpen: (historyOpen) => set({ historyOpen }),
+      setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
+      setReading: (reading) => set({ reading }),
+      selectLayers: (selectedLayers) => set({ selectedLayers: [...new Set(selectedLayers)] }),
+      setTool: (tool) => set({ tool }),
+      setBrush: (brush) => set({ brush }),
+      dismissJob: (id) =>
+        set((state) => {
+          const jobs = { ...state.jobs }
+          delete jobs[id]
+          return { jobs }
+        }),
+      dismissDownload: (id) =>
+        set((state) => {
+          const downloads = { ...state.downloads }
+          delete downloads[String(id)]
+          return { downloads }
+        }),
     }),
-  dismissDownload: (id) =>
-    set((state) => {
-      const downloads = { ...state.downloads }
-      delete downloads[String(id)]
-      return { downloads }
-    }),
-}))
+    {
+      name: 'koharu.workspace',
+      // The choices a user makes once and expects again next time, as Photoshop keeps its tool
+      // and brush; what's selected, running, or open starts afresh.
+      partialize: ({ tool, brush, processingScope, processingStages, galleryOpen }) => ({
+        tool,
+        brush,
+        processingScope,
+        processingStages,
+        galleryOpen,
+      }),
+    },
+  ),
+)
 
 /** Every run's events so far, as the editor loads. */
 export function receiveRuns(events: PipelineEvent[]): void {
@@ -190,6 +204,11 @@ export function receivePipeline(event: PipelineEvent): void {
   }))
 }
 
+/** `job` with a page a stage failed on, which shows once the run ends. */
+function failed(job: Job, { page, reason }: { page: PageId; reason: string }): Job {
+  return { ...job, error: reason, failed: [...new Set([...job.failed, page])] }
+}
+
 function fold(job: Job | undefined, event: PipelineEvent): Job {
   const current: Job = job ?? {
     id: event.run,
@@ -200,12 +219,14 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     stage: null,
     page: null,
     error: null,
+    failed: [],
   }
   switch (event.kind) {
     case 'queued':
       return { ...current, total: event.steps }
     case 'started':
-    case 'finished': {
+    case 'finished':
+    case 'failed': {
       const active = current.active.filter(
         (step) => step.page !== event.page || step.stage !== event.stage,
       )
@@ -213,11 +234,11 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       const stage = active.at(-1)?.stage ?? null
       const page = stage === 'glossary' ? null : active.find((step) => step.stage === stage)?.page
       return {
-        ...current,
+        ...(event.kind === 'failed' ? failed(current, event) : current),
         active,
         stage,
         page: page ?? null,
-        completed: current.completed + Number(event.kind === 'finished'),
+        completed: current.completed + Number(event.kind !== 'started'),
         glossary: event.kind === 'finished' && event.stage === 'glossary' ? null : current.glossary,
       }
     }
@@ -232,27 +253,19 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         fastSfx:
           event.completed < event.total ? { completed: event.completed, total: event.total } : null,
       }
-    case 'ended':
-      // A failure names its own page and stage: the last started may be another page in flight.
-      return event.outcome.kind === 'failed'
-        ? {
-            ...current,
-            active: [],
-            state: 'failed',
-            glossary: null,
-            fastSfx: null,
-            stage: event.outcome.stage,
-            page: event.outcome.stage === 'glossary' ? null : event.outcome.page,
-            error: event.outcome.reason,
-          }
-        : {
-            ...current,
-            active: [],
-            state: event.outcome.kind,
-            glossary: null,
-            fastSfx: null,
-            error: null,
-          }
+    case 'ended': {
+      const { outcome } = event
+      const ended = outcome.kind === 'failed' ? failed(current, outcome) : current
+      return {
+        ...ended,
+        active: [],
+        glossary: null,
+        fastSfx: null,
+        stage: outcome.kind === 'failed' ? outcome.stage : ended.stage,
+        page: outcome.kind === 'failed' && outcome.stage !== 'glossary' ? outcome.page : ended.page,
+        state: ended.failed.length > 0 ? 'failed' : outcome.kind,
+      }
+    }
   }
 }
 
@@ -274,35 +287,4 @@ export function receivePickedColor(color: string): void {
   useKoharuStore.setState((state) => ({
     picked: { color, serial: (state.picked?.serial ?? 0) + 1 },
   }))
-}
-
-export function receivePreferences(preferences: Preferences): void {
-  useKoharuStore.setState({ preferences })
-}
-
-export function receiveModels(models: Model[]): void {
-  useKoharuStore.setState({ models })
-}
-
-export function receiveError(message: string): void {
-  toast.add({ type: 'error', title: 'Could not complete that action', description: message })
-}
-
-/** A CSS hex colour as the canvas's straight RGBA, from 0 to 1. */
-export function hexToRgba(hex: string): Rgba {
-  const value = hex.replace('#', '')
-  const channel = (start: number) => Number.parseInt(value.slice(start, start + 2), 16) / 255
-  return [channel(0), channel(2), channel(4), 1]
-}
-
-/** The canvas's RGBA as a CSS hex colour, its alpha left out. */
-export function rgbaToHex(color: Rgba): string {
-  return `#${color
-    .slice(0, 3)
-    .map((channel) =>
-      Math.round(Math.min(1, Math.max(0, channel)) * 255)
-        .toString(16)
-        .padStart(2, '0'),
-    )
-    .join('')}`.toUpperCase()
 }

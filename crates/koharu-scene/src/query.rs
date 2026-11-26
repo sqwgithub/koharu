@@ -10,7 +10,8 @@ use crate::{Background, History, Layer, LayerId, Page, PageId, ProjectId, Result
 #[derive(Clone, Debug, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(tag = "query", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Query {
-    /// List the pages in order, with their sizes and backgrounds.
+    /// List the pages in order, with their sizes, backgrounds, and how many
+    /// of their blocks are translated.
     GetProject,
     /// Get one page with its layers, each holding its children, masks among
     /// them.
@@ -44,7 +45,9 @@ pub struct ProjectAnswer {
     pub linked_folder: bool,
 }
 
-/// A page without its layers, which `get_page` answers.
+/// A page without its layers, which `get_page` answers, and how far its
+/// translation is, as a CAT tool's file list shows each file's progress,
+/// Trados Studio's Files view among them.
 #[derive(Clone, Debug, Serialize, Type)]
 pub struct PageSummary {
     pub id: PageId,
@@ -53,6 +56,12 @@ pub struct PageSummary {
     pub excluded: bool,
     pub sfx_total: usize,
     pub sfx_visible: usize,
+    /// Its blocks, hidden ones too.
+    pub texts: usize,
+    /// Its blocks whose translation isn't blank. A cleared translation keeps
+    /// its style, and styling an untranslated block makes an empty one, so
+    /// neither counts.
+    pub translated: usize,
 }
 
 impl Session {
@@ -75,16 +84,23 @@ impl Session {
                             page.sfx().fold((0, 0), |(total, visible), layer| {
                                 (total + 1, visible + usize::from(layer.visible))
                             });
-                        PageSummary {
+                        let blocks = project.blocks(page.id)?;
+                        Ok(PageSummary {
                             id: page.id,
                             size: page.size,
                             background: page.background,
                             excluded: page.excluded,
                             sfx_total: total,
                             sfx_visible: visible,
-                        }
+                            texts: blocks.len(),
+                            translated: blocks
+                                .iter()
+                                .filter_map(|(_, block)| block.translation.as_ref())
+                                .filter(|text| !text.content.text().trim().is_empty())
+                                .count(),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<_>>()?,
             }),
             Query::GetPage { page } => Answer::Page(project.page(page)?.clone()),
             Query::GetLayer { layer } => Answer::Layer(Box::new(project.layer(layer)?.clone())),

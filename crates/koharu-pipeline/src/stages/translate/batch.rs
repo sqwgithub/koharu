@@ -240,7 +240,7 @@ impl<'a> Batch<'a> {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Stopped.into()),
-            fit = conversation.context.fit_request(model, pending_tokens as u64) => fit.with_context(|| self.location(0))?,
+            () = conversation.context.fit_request(model, pending_tokens as u64) => (),
         }
         let context = &conversation.context;
         self.retry_rows(max_output, |requested, retry| async move {

@@ -4,6 +4,7 @@
 mod app;
 mod commands;
 mod events;
+mod gallery;
 mod library;
 mod screen;
 
@@ -33,15 +34,16 @@ pub fn run(context: tauri::Context<CefRuntime>) -> Result<()> {
             "KOHARU_DEV_DATA_DIR must be an absolute path"
         );
     }
-    // A development launch can keep its projects apart from the installation.
-    let projects = match dev_data.as_deref().or_else(|| koharu_runtime::root()) {
-        Some(folder) => folder.join("projects"),
+    // Beside the store in Koharu's root, and in the app's local data folder
+    // otherwise, which is a per-user install's folder too. That is Tauri's
+    // `app_local_data_dir`, which needs the app this builds.
+    let data = match dev_data.as_deref().or_else(|| koharu_runtime::root()) {
+        Some(folder) => folder.to_path_buf(),
         None => dirs::data_local_dir()
             .context("the user's local data folder is unknown")?
-            .join(&context.config().identifier)
-            .join("projects"),
+            .join(&context.config().identifier),
     };
-    let library = Library::new(projects)?;
+    let library = Library::new(data.join("projects"))?;
 
     // The process's, which the pipeline draws a painted area's page with.
     let renderer = Renderer::get().clone();
@@ -79,8 +81,15 @@ pub fn run(context: tauri::Context<CefRuntime>) -> Result<()> {
     });
 
     let cef = Cef::default()
-        // Lets the main webview render off-screen; a process-wide setting.
-        .with_settings(|settings| settings.windowless_rendering_enabled = 1)
+        .with_settings(|settings| {
+            // Lets the main webview render off-screen; a process-wide setting.
+            settings.windowless_rendering_enabled = 1;
+            // The macOS keychain item holding the cookies' key. Every Chromium
+            // app shares the default one, and macOS asks for the user's
+            // password when another app made it.
+            settings.keychain_service_name = "Koharu Safe Storage".into();
+            settings.keychain_account_name = "Koharu".into();
+        })
         .on_window_event({
             let app = Arc::clone(&app);
             move |label, _, window, event| screen::on_window_event(&app, label, window, event)
@@ -144,6 +153,8 @@ pub fn run(context: tauri::Context<CefRuntime>) -> Result<()> {
         }))
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                // Sign-in windows open anew each time.
+                .with_filter(|label| label == screen::MAIN)
                 .with_state_flags(
                     StateFlags::SIZE
                         | StateFlags::POSITION
@@ -160,6 +171,7 @@ pub fn run(context: tauri::Context<CefRuntime>) -> Result<()> {
         .manage(app)
         .invoke_handler(commands::handler())
         .setup(move |tauri| {
+            tauri.manage(gallery::client(tauri.handle().clone())?);
             let app = tauri.state::<Arc<App>>();
             app.start(tauri.handle().clone());
             Ok(screen::open(tauri.handle(), &app.screen, gpu, shared)?)

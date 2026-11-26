@@ -64,6 +64,20 @@ fn canonical(value: &impl serde::Serialize) -> Result<Hash> {
     Ok(Hash::of(&bytes))
 }
 
+/// Text layer `id`'s text laid out, falling back on `families`; `None` when
+/// it has no characters.
+pub(super) fn laid(
+    id: LayerId,
+    layer: &Text,
+    families: &[String],
+    dialogue: bool,
+) -> Result<Option<text::TextLayout>> {
+    text::layout(layer, dialogue, |style, characters| {
+        fonts::chain(style, families, characters, &layer.language)
+    })
+    .with_context(|| format!("text layer {id} couldn't be laid out"))
+}
+
 impl Renderer {
     /// What `key` holds, `build` building it when nothing does. Two renders
     /// may both build it: one waiting on the other's build inside rayon could
@@ -106,10 +120,7 @@ impl Renderer {
             content, style, frame, direction, language, &families, dialogue,
         ))?;
         self.retain(key, || {
-            let layout = text::layout(layer, dialogue, |style, characters| {
-                fonts::chain(style, &families, characters, language)
-            })
-            .with_context(|| format!("text layer {id} couldn't be laid out"))?;
+            let layout = laid(id, layer, &families, dialogue)?;
             Ok(layout.map(|layout| Content::Text(Arc::new(layout))))
         })
     }

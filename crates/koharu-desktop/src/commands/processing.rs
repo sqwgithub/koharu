@@ -46,6 +46,7 @@ pub async fn fill(
         page,
         area: Area { rect, pixels },
         prompt,
+        layer: None,
     };
     Ok(Some(app.process(
         target,
@@ -66,6 +67,7 @@ pub async fn recognize_selection(app: State<'_, Arc<App>>) -> Result<Option<RunI
         page,
         area: Area { rect, pixels },
         prompt: None,
+        layer: None,
     };
     Ok(Some(app.process(
         target,

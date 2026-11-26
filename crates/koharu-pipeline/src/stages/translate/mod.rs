@@ -9,6 +9,8 @@ mod placement;
 mod rules;
 mod turn;
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
 use icu_experimental::displaynames::{
@@ -19,17 +21,15 @@ use icu_locale::LocaleExpander;
 use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
 use indoc::formatdoc;
 use koharu_llm::rig::{completion::Reasoning, driver::DynModel};
-use koharu_scene::{Content, GlossaryEntry, LayerId, Op, Project};
-use rayon::prelude::*;
+use koharu_scene::{GlossaryEntry, LayerId, Op, PageId, Project};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tracing::{Instrument as _, info_span};
 
 pub(crate) use self::conversation::{Conversation, Conversations};
-pub use self::placement::placement;
 use self::turn::Turn;
-use super::{Member, Stopped, Task, action, key};
+use super::{Member, Stopped, Task, action, key, writable};
 use crate::{PipelineConfig, Stage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,7 +48,7 @@ pub struct TranslatorConfig {
     pub instructions: String,
     /// Whether each page's turn shows the model the page itself beside its
     /// texts, as an image goes with a chat message to OpenAI's and Gemini's
-    /// models; only for a model that reads images.
+    /// models; a model that reads no images goes without it.
     pub vision: bool,
     /// Translate repeated sound effects using the global sound-effect glossary.
     pub fast_sfx: bool,
@@ -180,12 +180,13 @@ pub(crate) async fn translate(
     } = page;
     if texts.is_empty() {
         return member
-            .apply(Stage::Translate, move |project| {
+            .apply(Stage::Translate, move |session| {
+                let project = session.project();
                 ensure!(
                     project.glossary() == glossary,
                     "the project's glossary changed during translation"
                 );
-                written(project, kept, &translator, &global)
+                written(&project, kept, &translator, &global)
             })
             .await;
     }
@@ -215,22 +216,34 @@ pub(crate) async fn translate(
         .map(|((block, source), text)| (block, source, text))
         .chain(kept)
         .collect();
+    let (translated, patches) = tokio::task::spawn_blocking({
+        let member = member.clone();
+        let target = translator.target.clone();
+        let global = global.clone();
+        move || -> Result<_> {
+            let project = member.session.lock().project();
+            let patches = placement_patches(&project, &translated, &target, &global)?;
+            Ok((translated, patches))
+        }
+    })
+    .await??;
     member
-        .apply(Stage::Translate, move |project| {
+        .apply(Stage::Translate, move |session| {
+            let project = session.project();
             ensure!(
                 project.glossary() == glossary,
                 "the project's glossary changed during translation"
             );
             for ((id, language), source) in blocks.iter().zip(texts) {
-                let Content::Block(block) = &project.layer(*id)?.content else {
-                    anyhow::bail!("translated layer is no longer a text block");
+                let Some(block) = writable(&project, *id) else {
+                    continue;
                 };
                 ensure!(
                     block.source.language == *language && block.source.content.text() == source,
                     "source text changed during translation"
                 );
             }
-            written(project, translated, &translator, &global)
+            applied(&project, translated, &translator, &global, patches)
         })
         .await
 }
@@ -245,7 +258,7 @@ async fn translation_model(
     Ok(match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
         // its engine runs on a thread of its own, so the turn waits off the
-        // GPU thread, and the other stages' models run meanwhile.
+        // GPU thread, and the other stages go on.
         Some(key) => {
             let (reference, images) = (translator.model.clone(), translator.vision);
             task.inference(&[member], move |models| {
@@ -320,82 +333,114 @@ fn sight(scan: &image::DynamicImage) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// The ops writing each block's translation, placed, into the project as it
-/// is now.
+/// Places translations together by page so they can stay clear of each other.
+fn placement_patches(
+    project: &Project,
+    translated: &[(LayerId, LanguageIdentifier, TextAnswer)],
+    target: &LanguageIdentifier,
+    global: &[GlossaryEntry],
+) -> Result<HashMap<LayerId, Value>> {
+    let mut pages = HashMap::<PageId, Vec<(LayerId, String)>>::new();
+    for (id, _, answer) in translated {
+        let Some(block) = writable(project, *id) else {
+            continue;
+        };
+        let source = block.source.content.text();
+        if project.keeps_original(global, *id, &source)
+            || (answer.reason.is_none() && answer.text.trim() == source.trim())
+        {
+            continue;
+        }
+        let (page, _) = project.parent(*id)?;
+        pages
+            .entry(page.id)
+            .or_default()
+            .push((*id, answer.text.clone()));
+    }
+    let mut patches = HashMap::new();
+    for (page, translations) in pages {
+        patches.extend(placement::place(project, page, &translations, target)?);
+    }
+    Ok(patches)
+}
+
 fn written(
     project: &Project,
     translated: Vec<(LayerId, LanguageIdentifier, TextAnswer)>,
     config: &TranslatorConfig,
     global: &[GlossaryEntry],
 ) -> Result<Vec<Op>> {
+    let patches = placement_patches(project, &translated, &config.target, global)?;
+    applied(project, translated, config, global, patches)
+}
+
+fn applied(
+    project: &Project,
+    translated: Vec<(LayerId, LanguageIdentifier, TextAnswer)>,
+    config: &TranslatorConfig,
+    global: &[GlossaryEntry],
+    mut patches: HashMap<LayerId, Value>,
+) -> Result<Vec<Op>> {
     let target = &config.target;
-    // Each block's placement reads the project as it is before any of them,
-    // so they're found in parallel: a balloon's room split is a flood over
-    // its pixels, run for each of its texts.
-    let placed: Vec<_> = translated
-        .into_par_iter()
-        .filter_map(|(block, source, text)| {
-            let Ok(Content::Block(found)) = project.layer(block).map(|layer| &layer.content) else {
-                return None;
-            };
-            // Its clean-up would erase the lettering for the translation to
-            // redraw it in another hand.
-            let source_text = found.source.content.text();
-            let preserved = project.keeps_original(global, block, &source_text);
-            let review = text.reason.map(
-                |reason| json!({"source":source_text, "translation":text.text,"reason":reason}),
-            );
-            let text = text.text;
-            let unchanged = (review.is_none() && text.trim() == source_text.trim()) || preserved;
-            let placed = (!unchanged).then(|| placement(project, block, target));
-            let mark = (unchanged && !preserved)
-                .then(|| crate::resume::unchanged_translation(&source_text, target));
-            Some((block, source, text, placed, mark, review))
-        })
-        .collect();
     let mut ops = Vec::new();
-    for (block, source, text, placed, mark, review) in placed {
+    for (id, source, answer) in translated {
+        let Some(block) = writable(project, id) else {
+            continue;
+        };
+        let source_text = block.source.content.text();
+        let preserved = project.keeps_original(global, id, &source_text);
+        let unchanged = answer.reason.is_none() && answer.text.trim() == source_text.trim();
+        let review = answer
+            .reason
+            .map(|reason| json!({"source":source_text, "translation":answer.text,"reason":reason}));
         if review.is_some()
             || project
-                .layer(block)?
+                .layer(id)?
                 .attributes
                 .get("koharu")
                 .is_some_and(|attrs| attrs.contains_key("translation_review"))
         {
             ops.push(Op::SetAttribute {
-                layer: block.into(),
+                layer: id.into(),
                 namespace: "koharu".into(),
                 key: "translation_review".into(),
                 value: review,
             });
         }
         ops.push(Op::SetAttribute {
-            layer: block.into(),
-            namespace: "koharu".to_owned(),
-            key: "translation_unchanged".to_owned(),
-            value: mark,
+            layer: id.into(),
+            namespace: "koharu".into(),
+            key: "translation_unchanged".into(),
+            value: (unchanged && !preserved)
+                .then(|| crate::resume::unchanged_translation(&source_text, target)),
         });
-        let Some(placed) = placed else {
+        if preserved || unchanged {
             ops.push(Op::UpdateLayer {
-                layer: block.into(),
+                layer: id.into(),
                 patch: json!({"translation": null, "cleanup": {"visible": false}}),
             });
             continue;
+        }
+        let Some(patch) = patches.remove(&id) else {
+            continue;
         };
         ops.push(Op::SetText {
-            layer: block.into(),
-            text,
+            layer: id.into(),
+            text: answer.text,
         });
-        ops.push(placed?);
         ops.push(Op::UpdateLayer {
-            layer: block.into(),
+            layer: id.into(),
+            patch,
+        });
+        ops.push(Op::UpdateLayer {
+            layer: id.into(),
             patch: json!({"translation": {"language": target}, "cleanup": {"visible": true}}),
         });
         let parameters = json!({"sourceLanguage": source, "targetLanguage": target});
         ops.push(Op::SetAttribute {
-            layer: block.into(),
-            namespace: "c2pa".to_owned(),
-            key: "translation".to_owned(),
+            layer: id.into(),
+            namespace: "c2pa".into(),
+            key: "translation".into(),
             value: Some(action("c2pa.translated", &config.model, Some(parameters))),
         });
     }
@@ -431,8 +476,54 @@ fn name(target: &LanguageIdentifier) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
+    use koharu_scene::{Edit, Session};
 
     use super::*;
+
+    #[test]
+    fn a_balloon_locked_while_translating_leaves_the_others_their_translation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("test.khr"))?;
+        let block = |x: f64| {
+            json!({"kind": "block", "source": {
+                "content": "猫", "language": "ja",
+                "frame": {"box": {"bounds": {"x": x, "y": 20.0, "width": 40.0, "height": 120.0}}},
+            }})
+        };
+        session.apply(Edit {
+            label: "test".to_owned(),
+            ops: serde_json::from_value(json!([
+                {"op": "add_page", "id": "$p", "index": 0, "size": {"width": 400, "height": 400}},
+                {"op": "add_layer", "id": "$balloon", "page": "$p", "index": 0,
+                    "layer": {"kind": "balloon", "outline": "M0 0 L200 0 L200 160 L0 160 Z"}},
+                {"op": "add_layer", "page": "$p", "parent": "$balloon", "index": 0,
+                    "layer": block(20.0)},
+                {"op": "add_layer", "page": "$p", "index": 1, "layer": block(220.0)},
+                // The lock comes on after the translator read the page.
+                {"op": "update_layer", "layer": "$balloon", "patch": {"locked": true}},
+            ]))?,
+        })?;
+        let project = session.project();
+        let page = project.pages().next().context("a page")?.id;
+        let translated = project
+            .blocks(page)?
+            .into_iter()
+            .map(|(block, _)| (block, langid!("ja"), TextAnswer::from("Cat".to_owned())))
+            .collect();
+        let ops = written(&project, translated, &TranslatorConfig::default(), &[])?;
+        session.apply(Edit {
+            label: "translate".to_owned(),
+            ops,
+        })?;
+        let translations: Vec<Option<String>> = session
+            .project()
+            .blocks(page)?
+            .into_iter()
+            .map(|(_, block)| block.translation.as_ref().map(|text| text.content.text()))
+            .collect();
+        assert_eq!(translations, [None, Some("Cat".to_owned())]);
+        Ok(())
+    }
 
     #[test]
     fn a_language_cldr_doesnt_name_fails() {

@@ -4,8 +4,7 @@ import { ChevronDown, Eye, EyeOff, Minus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { InferenceControl } from '@/components/editor/InferenceControl'
-import { call } from '@/lib/backend'
-import { usePage, useProject } from '@/lib/queries'
+import { send, usePage, useProject } from '@/lib/queries'
 import { pipelineStages, useKoharuStore, type PipelineScope } from '@/lib/store'
 import { commands, type PageSummary, type Stage, type Target } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -54,7 +53,7 @@ function SfxMenu({
           value={state}
           onValueChange={(value) => {
             if (value !== state)
-              void call(commands.edit, {
+              send(commands.edit, {
                 label: value === 'show' ? show : hide,
                 ops: [
                   {
@@ -63,7 +62,7 @@ function SfxMenu({
                     visible: value === 'show',
                   },
                 ],
-              }).catch(() => undefined)
+              })
           }}
         >
           <DropdownMenuRadioItem value='show' closeOnClick>
@@ -109,7 +108,7 @@ export function CanvasCommandBar() {
           }
     // A run takes its stages in the pipeline's order, whichever order they were picked in.
     const ordered = pipelineStages.filter((stage) => stages.includes(stage))
-    void call(commands.runPipeline, target, ordered, resume).catch(() => undefined)
+    send(commands.runPipeline, target, ordered, resume)
   }
 
   return (

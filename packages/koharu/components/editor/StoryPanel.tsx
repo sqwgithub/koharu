@@ -1,12 +1,12 @@
 'use client'
 
+import { useMutation } from '@tanstack/react-query'
 import { defaultRangeExtractor, observeElementRect, useVirtualizer } from '@tanstack/react-virtual'
 import { Languages, MoreHorizontal } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CommitTextarea } from '@/components/controls/CommitTextarea'
-import { call, dispatch } from '@/lib/backend'
 import {
   findLayer,
   isBlockLayer,
@@ -16,7 +16,7 @@ import {
   type BlockLayer,
   type TextLayer,
 } from '@/lib/document'
-import { usePageStory, useProject } from '@/lib/queries'
+import { send, usePageStory, useProject } from '@/lib/queries'
 import { deleteLayers, setSourceText, setText } from '@/lib/scene'
 import { useKoharuStore } from '@/lib/store'
 import { commands, type LayerId, type PageId } from '@koharu/ipc/protocol'
@@ -37,7 +37,7 @@ import { cn } from '@koharu/ui/lib/utils'
  * A page's texts load as the list reaches them. Editing a field edits its layer; focusing it
  * selects the layer, showing its page first when the canvas shows another, as the page rail does.
  * Scrolling only browses: the list scrolls to the page the canvas shows when that changes, unless
- * the change came from the list itself. */
+ * the change came from the list itself, and to a text the canvas or Layers selects. */
 export function StoryPanel() {
   const { t } = useTranslation()
   const project = useProject().data
@@ -72,6 +72,19 @@ export function StoryPanel() {
     virtualizer.scrollToIndex(shownIndex, { align: 'start' })
   }, [shownIndex, virtualizer])
 
+  // The selected text moves as its page and those before it load and are measured, each a render
+  // of this list, so it's kept in view until the user scrolls.
+  const selected = useKoharuStore((state) => state.selectedLayers)
+  const following = useRef(true)
+  useLayoutEffect(() => {
+    following.current = true
+  }, [selected])
+  useLayoutEffect(() => {
+    if (!following.current) return
+    const text = list.current?.querySelector('[data-selected=true]')
+    if (text && !text.contains(document.activeElement)) text.scrollIntoView({ block: 'nearest' })
+  })
+
   if (pages.length === 0) {
     return (
       <p className='px-4 py-8 text-center text-[10px] leading-4 text-muted-foreground'>
@@ -80,7 +93,17 @@ export function StoryPanel() {
     )
   }
   return (
-    <ScrollArea className='min-h-0 flex-1' viewportClassName='p-1' viewportRef={list}>
+    <ScrollArea
+      className='min-h-0 flex-1'
+      viewportClassName='p-1'
+      viewportRef={list}
+      onWheel={() => {
+        following.current = false
+      }}
+      onPointerDown={() => {
+        following.current = false
+      }}
+    >
       <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
         {virtualizer.getVirtualItems().map((item) => {
           const page = pages[item.index]
@@ -106,19 +129,24 @@ export function StoryPanel() {
   )
 }
 
-/** Shows `page` on the canvas as clicking it in the page rail does: it alone selected among the
+/** Shows a page on the canvas as clicking it in the page rail does: it alone selected among the
  * pages, and no layer. */
-function showPage(page: PageId): Promise<null> {
-  const { selectPages, selectLayers } = useKoharuStore.getState()
-  selectPages([page])
-  selectLayers([])
-  return call(commands.show, page)
+function useShowPage() {
+  return useMutation({
+    mutationFn: (page: PageId) => {
+      const { selectPages, selectLayers } = useKoharuStore.getState()
+      selectPages([page])
+      selectLayers([])
+      return commands.show(page, null)
+    },
+  })
 }
 
 /** A page's heading, which shows the page, and its texts, read when the list first reaches it. */
 function StoryPage({ page, number, shown }: { page: PageId; number: number; shown: boolean }) {
   const { t } = useTranslation()
   const data = usePageStory(page).data
+  const show = useShowPage()
   // The scene's order, each text found in the page as it shows; one the page doesn't have yet,
   // between the two reads of a change, waits for the next.
   const texts = useMemo(
@@ -143,7 +171,7 @@ function StoryPage({ page, number, shown }: { page: PageId; number: number; show
           size='xs'
           className='h-5 px-1 text-[10px] font-semibold text-muted-foreground hover:bg-primary/10 hover:text-foreground in-data-[shown=true]:text-primary'
           onClick={() => {
-            if (!shown) void showPage(page).catch(() => undefined)
+            if (!shown) show.mutate(page)
           }}
         >
           {t('navigator.pageNumber', { number })}
@@ -182,9 +210,9 @@ function ReadingNumber({ number, sfx }: { number: number; sfx: boolean }) {
 }
 
 /** A text's number and fields, highlighted while its layer, or one of a block's parts, is
- * selected, and scrolled into view when the canvas or Layers selects it. Under its number, while
- * the pointer is on it or it's selected, a block shows a button that translates it alone, and
- * every text a menu that deletes it. */
+ * selected. Under its number, while the pointer is on it or it's selected, a block shows a button
+ * that translates it alone, and every text a menu that deletes it, and reads or cleans up a block
+ * alone. */
 function StoryText({
   page,
   shown,
@@ -200,7 +228,6 @@ function StoryText({
   locked: boolean
 }) {
   const { t } = useTranslation()
-  const row = useRef<HTMLDivElement>(null)
   const ids = isBlockLayer(layer)
     ? [layer.id, layer.cleanup?.id, layer.mask?.id].filter((id): id is LayerId => id !== undefined)
     : [layer.id]
@@ -208,13 +235,7 @@ function StoryText({
     state.selectedLayers.some((selected) => ids.includes(selected)),
   )
   const setStoryHover = useKoharuStore((state) => state.setStoryHover)
-
-  useEffect(() => {
-    const element = row.current
-    if (selected && element && !element.contains(document.activeElement)) {
-      element.scrollIntoView({ block: 'nearest' })
-    }
-  }, [selected])
+  const show = useShowPage()
 
   const focus = () => {
     const { selectedLayers, selectLayers } = useKoharuStore.getState()
@@ -223,26 +244,23 @@ function StoryText({
       return
     }
     // Then the text, once the canvas shows its page.
-    void showPage(page)
-      .then(() => selectLayers([layer.id]))
-      .catch(() => undefined)
+    show.mutate(page, { onSuccess: () => selectLayers([layer.id]) })
   }
 
   // As Layers deletes a layer: Undo brings it back, so nothing asks first.
-  const remove = () =>
-    void call(deleteLayers, [layer.id])
-      .then(() => {
-        const { selectedLayers, selectLayers } = useKoharuStore.getState()
-        selectLayers(selectedLayers.filter((selected) => !ids.includes(selected)))
-      })
-      .catch(() => undefined)
+  const removal = useMutation({
+    mutationFn: () => deleteLayers([layer.id]),
+    onSuccess: () => {
+      const { selectedLayers, selectLayers } = useKoharuStore.getState()
+      selectLayers(selectedLayers.filter((selected) => !ids.includes(selected)))
+    },
+  })
 
   const name = plainText(isBlockLayer(layer) ? (layer.translation ?? layer.source) : layer)
   const field =
     'min-h-8 w-full max-w-full min-w-0 resize-none overflow-hidden rounded-md bg-background px-1.5 py-1 text-[12px] leading-4 md:text-[12px]'
   return (
     <div
-      ref={row}
       data-selected={selected}
       className='group grid grid-cols-[auto_minmax(0,1fr)] gap-1 rounded-md p-1 data-[selected=true]:bg-accent'
       onFocus={focus}
@@ -264,12 +282,7 @@ function StoryText({
                   disabled={locked}
                   className='size-5 rounded-md border-primary/20 bg-primary/15 text-accent-foreground opacity-0 group-hover:opacity-100 group-data-[selected=true]:opacity-100 hover:bg-primary/25 hover:text-accent-foreground focus-visible:opacity-100 dark:border-primary/30 dark:bg-primary/25 dark:hover:bg-primary/35'
                   onClick={() =>
-                    void call(
-                      commands.runPipeline,
-                      { blocks: [layer.id] },
-                      ['translate'],
-                      false,
-                    ).catch(() => undefined)
+                    send(commands.runPipeline, { blocks: [layer.id] }, ['translate'], false)
                   }
                 />
               }
@@ -295,15 +308,21 @@ function StoryText({
           >
             <MoreHorizontal className='size-3' />
           </DropdownMenuTrigger>
-          <DropdownMenuContent
-            align='start'
-            className='w-auto min-w-20 border border-border/50 p-0.5 shadow-sm ring-0'
-          >
+          <DropdownMenuContent align='start' className='w-auto min-w-20'>
+            {isBlockLayer(layer) &&
+              (['recognize', 'inpaint'] as const).map((stage) => (
+                <DropdownMenuItem
+                  key={stage}
+                  disabled={locked}
+                  onClick={() => send(commands.runPipeline, { blocks: [layer.id] }, [stage], false)}
+                >
+                  {t(`phase.${stage}`)}
+                </DropdownMenuItem>
+              ))}
             <DropdownMenuItem
               variant='destructive'
               disabled={locked}
-              className='min-h-7 gap-1 px-1.5 py-0.5 text-[11px]'
-              onClick={remove}
+              onClick={() => removal.mutate()}
             >
               {t('navigator.delete')}
             </DropdownMenuItem>
@@ -325,7 +344,7 @@ function StoryText({
               disabled={locked}
               className={`${field} text-muted-foreground`}
               value={plainText(layer.source)}
-              onCommit={(text) => dispatch(setSourceText, layer.id, text)}
+              onCommit={(text) => send(setSourceText, layer.id, text)}
             />
             <CommitTextarea
               aria-label={t('layers.translationLabel', { name })}
@@ -334,7 +353,7 @@ function StoryText({
               disabled={locked}
               className={`${field} border-primary/25`}
               value={plainText(layer.translation)}
-              onCommit={(text) => dispatch(setText, layer.id, text)}
+              onCommit={(text) => send(setText, layer.id, text)}
             />
           </>
         ) : (
@@ -345,7 +364,7 @@ function StoryText({
             disabled={locked}
             className={field}
             value={plainText(layer)}
-            onCommit={(text) => dispatch(setText, layer.id, text)}
+            onCommit={(text) => send(setText, layer.id, text)}
           />
         )}
       </div>

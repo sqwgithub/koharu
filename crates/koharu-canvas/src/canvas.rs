@@ -17,6 +17,7 @@ use koharu_renderer::{Drawing, Gpu, Label, Renderer};
 use koharu_scene::{CharStyle, Content, Layer, LayerId, PageId, Rgba, Session, Text};
 use kurbo::{Affine, Point, Rect, Shape as _, Size, TranslateScale, Vec2};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent, NamedKey};
 use ui_events::pointer::{
     PointerButton, PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent,
@@ -33,13 +34,30 @@ use crate::{
     selection::Selection,
     snapshot::{Part, Snapshot},
     tools::{self, pan::Pan, text::Draft},
-    typing::{Keyed, Typed, Typing},
+    typing::{Keyed, RubyEdit, Typed, Typing},
     view::{Sample, View},
 };
 
 /// How near a press, in device-independent pixels, still lands on the text
 /// being typed.
 const TYPING_SLACK: f64 = 4.0;
+
+/// A page shown beside the canvas's own in a two-page spread, as a book's
+/// facing pages are, on its `side`. A spread is only read: while one shows,
+/// the canvas takes no input and draws no overlay, so its pages' places
+/// never meet the tools.
+pub struct Facing {
+    pub snapshot: Snapshot,
+    pub side: Side,
+}
+
+/// Which side of the canvas's own page a facing page is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+}
 
 /// The page viewport over one open project. It reads the project, never
 /// writes it: every change leaves as an `Effect::Edit` for the host.
@@ -50,9 +68,11 @@ pub struct Canvas {
     view: View,
     colors: Colors,
     snapshot: Option<Snapshot>,
+    facing: Option<Facing>,
     tool: Tool,
     brush: Brush,
     story: Story,
+    original: bool,
     /// Story's numbers laid out, by number and whether it's a sound
     /// effect's, until the colours change.
     numbers: RefCell<HashMap<(usize, bool), Label>>,
@@ -94,6 +114,7 @@ struct Look {
     tool: Tool,
     brush: Brush,
     story: Story,
+    original: bool,
     selection: Vec<LayerId>,
     hover: Option<LayerId>,
     anchors: Vec<usize>,
@@ -120,9 +141,11 @@ impl Canvas {
             view: View::default(),
             colors: Colors::default(),
             snapshot: None,
+            facing: None,
             tool: Tool::default(),
             brush: Brush::default(),
             story: Story::default(),
+            original: false,
             numbers: RefCell::new(HashMap::new()),
             selection: Selection::default(),
             area: None,
@@ -166,7 +189,7 @@ impl Canvas {
         match typed {
             Some(_) if other => self.typing = None,
             Some(Some(layer)) => match typable(&snapshot.page().layers, layer) {
-                Some((text, _, role)) => {
+                Some((text, role)) => {
                     if let Some(typing) = &mut self.typing
                         && typing.rebase(&text, role).is_err()
                     {
@@ -185,6 +208,19 @@ impl Canvas {
         self.view.set_page(self.page_size(), other);
     }
 
+    /// Shows `facing` beside the page, or no page beside it; another
+    /// facing page fits the camera to the spread.
+    pub fn face(&mut self, facing: Option<Facing>) {
+        let shown = |facing: Option<&Facing>| facing.map(|f| (f.snapshot.page().id, f.side));
+        let other = shown(self.facing.as_ref()) != shown(facing.as_ref());
+        if facing.is_some() {
+            self.gesture = None;
+        }
+        self.facing = facing;
+        self.generation += 1;
+        self.view.set_page(self.page_size(), other);
+    }
+
     pub fn set_colors(&mut self, colors: Colors) {
         self.colors = colors;
         self.numbers.get_mut().clear();
@@ -193,6 +229,11 @@ impl Canvas {
     /// What the Story panel shows, which the canvas numbers the texts for.
     pub fn set_story(&mut self, story: Story) {
         self.story = story;
+    }
+
+    /// Whether the page shows its scan alone, without its layers.
+    pub fn set_original(&mut self, original: bool) {
+        self.original = original;
     }
 
     pub fn camera(&self) -> TranslateScale {
@@ -255,6 +296,18 @@ impl Canvas {
 
     pub fn selection(&self) -> &[LayerId] {
         self.selection.ids()
+    }
+
+    /// Moves the selection `by` page pixels with the Move tool, as an arrow
+    /// key does; nothing with another tool. Returns the edit.
+    pub fn nudge(&mut self, by: Vec2) -> Vec<Effect> {
+        if self.tool != Tool::Select {
+            return Vec::new();
+        }
+        let effects = self
+            .context()
+            .map_or_else(Vec::new, |cx| tools::select::nudge(&cx, by));
+        self.apply(effects)
     }
 
     /// Where the selection lies on the page, in page pixels, which the host
@@ -329,6 +382,14 @@ impl Canvas {
         }
     }
 
+    /// What the host's ruby field does while typing.
+    pub fn annotate_typing(&mut self, edit: &RubyEdit) -> anyhow::Result<()> {
+        match &mut self.typing {
+            Some(typing) => typing.annotate(edit),
+            None => Ok(()),
+        }
+    }
+
     /// The input method's composition while typing, `selected` being the
     /// part it has selected; empty when it stops composing.
     pub fn compose(&mut self, text: &str, selected: Option<(usize, usize)>) -> anyhow::Result<()> {
@@ -387,6 +448,9 @@ impl Canvas {
     /// released, its repeats included, so a held key never reaches the host
     /// halfway.
     pub fn key(&mut self, event: &KeyboardEvent) -> anyhow::Result<Option<Vec<Effect>>> {
+        if self.facing.is_some() {
+            return Ok(None);
+        }
         if let Some(typing) = &mut self.typing {
             return Ok(match typing.key(event)? {
                 Keyed::Taken(effects) => Some(effects),
@@ -457,6 +521,9 @@ impl Canvas {
 
     /// A pointer event in the window's physical pixels.
     pub fn input(&mut self, event: PointerEvent) -> anyhow::Result<Vec<Effect>> {
+        if self.facing.is_some() {
+            return Ok(Vec::new());
+        }
         let effects = match event {
             PointerEvent::Down(PointerButtonEvent {
                 button,
@@ -568,11 +635,11 @@ impl Canvas {
         // The Type tool types into the text it's pressed on, as a double
         // click with the select tool does.
         let types = self.tool == Tool::Text || (self.tool == Tool::Select && sample.clicks >= 2);
-        if let Some((layer, text, untranslated, role)) = (primary && types)
+        if let Some((layer, text, role)) = (primary && types)
             .then(|| text_at(&cx, sample.page))
             .flatten()
         {
-            let mut typing = Typing::layer(&self.renderer, layer, &text, untranslated, role)?;
+            let mut typing = Typing::layer(&self.renderer, layer, &text, role)?;
             typing.press(sample.page, false, 1);
             typing.dragging = Some(pointer);
             self.typing = Some(typing);
@@ -592,6 +659,9 @@ impl Canvas {
             }
             (Tool::Text, Some(PointerButton::Primary)) => {
                 Press::starts(Gesture::Draft(Draft::new(sample)))
+            }
+            (Tool::Block, Some(PointerButton::Primary)) => {
+                Press::starts(Gesture::Block(Draft::new(sample)))
             }
             (Tool::ColorPicker, Some(PointerButton::Primary)) => {
                 Press::answers(tools::picker::pick(&cx, sample)?)
@@ -736,7 +806,7 @@ impl Canvas {
         self.overlay(&mut drawing)?;
         let target = match self.target.take() {
             Some(target) if sized => target,
-            _ => Target::new(&gpu, width, height),
+            _ => Target::new(&gpu, width, height)?,
         };
         let target = self.target.insert(target);
         drawing.render(&target.view)?;
@@ -758,6 +828,7 @@ impl Canvas {
             tool: self.tool,
             brush: self.brush,
             story: self.story,
+            original: self.original,
             selection: self.selection.ids().to_vec(),
             hover: self.selection.hover(),
             anchors: self.selection.anchors().to_vec(),
@@ -774,7 +845,8 @@ impl Canvas {
         }
     }
 
-    /// The workspace around the page, and the page's white.
+    /// The workspace around the page, and the page's white, a spread's
+    /// both pages' as one sheet.
     fn base(&self, drawing: &mut Drawing) {
         let scene = &mut drawing.scene;
         scene.set_transform(Affine::IDENTITY);
@@ -783,6 +855,25 @@ impl Canvas {
         scene.set_transform(self.view.to_screen());
         scene.set_paint(Color::WHITE);
         scene.fill_rect(&self.page_size().to_rect());
+    }
+
+    /// Where the page and the facing page lie in the spread, each centred
+    /// on its height: the page at the origin when nothing faces it.
+    fn places(&self) -> (Vec2, Option<(&Snapshot, Vec2)>) {
+        let Some((snapshot, facing)) = self.snapshot.as_ref().zip(self.facing.as_ref()) else {
+            return (Vec2::ZERO, None);
+        };
+        let (page, beside) = (snapshot.size(), facing.snapshot.size());
+        let height = page.height.max(beside.height);
+        let top = |size: Size| (height - size.height) / 2.0;
+        let (page_x, beside_x) = match facing.side {
+            Side::Left => (beside.width, 0.0),
+            Side::Right => (0.0, page.width),
+        };
+        (
+            Vec2::new(page_x, top(page)),
+            Some((&facing.snapshot, Vec2::new(beside_x, top(beside)))),
+        )
     }
 
     /// The texture as last drawn.
@@ -800,6 +891,9 @@ impl Canvas {
     /// the selection's outlines and handles, following a drag, the hover,
     /// and the brush's ring.
     fn overlay(&self, drawing: &mut Drawing) -> anyhow::Result<()> {
+        if self.facing.is_some() {
+            return Ok(());
+        }
         let mut overlay = Overlay::new(drawing, &self.view, self.colors);
         let Some(cx) = self.context() else {
             return Ok(());
@@ -807,7 +901,9 @@ impl Canvas {
         let gesture = self.gesture.as_ref().map(|active| &active.gesture);
         let dragged = gesture.map(Gesture::dragged).unwrap_or_default();
         if self.story.shown {
-            self.story(&cx, &dragged, &mut overlay)?;
+            for (layer, control) in self.story_controls(&cx, &dragged) {
+                overlay.story_frame(control, self.story.hovered == Some(layer));
+            }
         }
         // A selected clean-up or mask is seen on its own in place of its
         // bounds: a mask as Photoshop's rubylith, half red over what it
@@ -865,13 +961,12 @@ impl Canvas {
                     .unwrap_or(control)
             })
             .collect();
-        for control in &selected {
-            overlay.control(control);
-        }
-        if let Some(hover) = self.selection.hover()
-            && !self.selection.contains(hover)
-            && let Some(control) = cx.snapshot.control(hover)
-        {
+        let hovered = self
+            .selection
+            .hover()
+            .filter(|&hover| !self.selection.contains(hover))
+            .and_then(|hover| cx.snapshot.control(hover));
+        for control in selected.iter().copied().chain(hovered) {
             overlay.control(control);
         }
         if self.tool == Tool::DirectSelect {
@@ -887,6 +982,16 @@ impl Canvas {
             }
         } else if let [control] = selected[..] {
             overlay.handles(control);
+        }
+        // Story's numbers over the selection's handles, so none hides behind
+        // one; each carries the overflow mark its corner would, which shows
+        // on the outlined frames' corners when they don't.
+        if self.story.shown {
+            self.story_numbers(&cx, &dragged, &mut overlay)?;
+        } else {
+            for control in selected.iter().copied().chain(hovered) {
+                overlay.overflow(control);
+            }
         }
         if let Some(typing) = self.shown_typing(cx.snapshot) {
             let transform = typing.transform();
@@ -906,10 +1011,27 @@ impl Canvas {
         Ok(())
     }
 
-    /// Each text's frame and its number in the scene's reading order, under
-    /// the selection's handles, so they never take a handle's place; a text
-    /// being dragged has them where the drag puts it, as its handles do.
-    fn story(
+    /// Each text in the scene's reading order, with its control: where a
+    /// drag puts it while it's dragged, as its handles go.
+    fn story_controls<'a>(
+        &self,
+        cx: &Context<'a>,
+        dragged: &'a [Control],
+    ) -> Vec<(LayerId, &'a Control)> {
+        let snapshot = cx.snapshot;
+        snapshot
+            .story()
+            .iter()
+            .filter_map(|&(layer, _)| {
+                let control = dragged.iter().find(|moved| moved.layer == layer);
+                Some((layer, control.or_else(|| snapshot.control(layer))?))
+            })
+            .collect()
+    }
+
+    /// Each text's number in the scene's reading order, on its frame's
+    /// top-left corner.
+    fn story_numbers(
         &self,
         cx: &Context,
         dragged: &[Control],
@@ -921,7 +1043,6 @@ impl Canvas {
             let Some(control) = control.or_else(|| cx.snapshot.control(layer)) else {
                 continue;
             };
-            overlay.story_frame(control, self.story.hovered == Some(layer));
             let label = match numbers.entry((index + 1, sfx)) {
                 Entry::Occupied(laid) => laid.into_mut(),
                 Entry::Vacant(place) => {
@@ -937,13 +1058,21 @@ impl Canvas {
                     }
                 }
             };
-            overlay.story_number(control.corners()[0], label, sfx)?;
+            overlay.story_number(control, label, sfx)?;
         }
         Ok(())
     }
 
+    /// The page's size, or a spread's both pages' side by side.
     fn page_size(&self) -> Size {
-        self.snapshot.as_ref().map_or(Size::ZERO, Snapshot::size)
+        let page = self.snapshot.as_ref().map_or(Size::ZERO, Snapshot::size);
+        match &self.facing {
+            Some(facing) => {
+                let beside = facing.snapshot.size();
+                Size::new(page.width + beside.width, page.height.max(beside.height))
+            }
+            None => page,
+        }
     }
 
     /// The page as the viewport shows it, without the layers a gesture
@@ -958,13 +1087,31 @@ impl Canvas {
             .as_ref()
             .and_then(Typing::target)
             .map(|layer| snapshot.frame().without(&[layer]));
-        let frame = self
+        let scan = snapshot.frame().background().filter(|_| self.original);
+        let scan = scan.map(|scan| scan.cropped());
+        let under = self
             .gesture
             .as_ref()
-            .and_then(|active| active.gesture.under())
+            .and_then(|active| active.gesture.under());
+        let frame = scan
+            .as_ref()
+            .or(under)
             .or(typed.as_ref())
             .unwrap_or(snapshot.frame());
-        frame.paint(self.view.to_screen(), self.view.size().to_rect(), drawing)?;
+        let (place, facing) = self.places();
+        let viewport = self.view.size().to_rect();
+        frame.paint(
+            self.view.to_screen() * Affine::translate(place),
+            viewport,
+            drawing,
+        )?;
+        if let Some((facing, place)) = facing {
+            facing.frame().paint(
+                self.view.to_screen() * Affine::translate(place),
+                viewport,
+                drawing,
+            )?;
+        }
         if let Some(typing) = self.shown_typing(snapshot) {
             let transform = self.view.to_screen() * typing.transform();
             Overlay::new(drawing, &self.view, self.colors)
@@ -993,22 +1140,21 @@ fn id(pointer: &PointerInfo) -> u64 {
 
 /// The text a press at `page` types into: the topmost text or block it
 /// picks, with what `typable` gives for it.
-fn text_at(cx: &Context, page: Point) -> Option<(LayerId, Text, bool, Option<koharu_scene::Role>)> {
+fn text_at(cx: &Context, page: Point) -> Option<(LayerId, Text, Option<koharu_scene::Role>)> {
     let layer = cx.snapshot.hit(page)?.layer;
-    let (text, untranslated, role) = typable(&cx.snapshot.page().layers, layer)?;
-    Some((layer, text, untranslated, role))
+    let (text, role) = typable(&cx.snapshot.page().layers, layer)?;
+    Some((layer, text, role))
 }
 
 /// `layer`'s text as typing takes it: a text layer's, or a block's
-/// translation, and its source, standing in, when it has none, which the
-/// flag says.
-fn typable(layers: &[Layer], layer: LayerId) -> Option<(Text, bool, Option<koharu_scene::Role>)> {
+/// translation, blank with the source's geometry and style if it has none.
+fn typable(layers: &[Layer], layer: LayerId) -> Option<(Text, Option<koharu_scene::Role>)> {
     layers.iter().find_map(|found| match &found.content {
         _ if found.id != layer => typable(&found.children, layer),
-        Content::Text(text) => Some(((**text).clone(), false, None)),
+        Content::Text(text) => Some(((**text).clone(), None)),
         Content::Block(block) => Some(match &block.translation {
-            Some(translation) => (translation.clone(), false, Some(block.role)),
-            None => (block.source.clone(), true, Some(block.role)),
+            Some(translation) => (translation.clone(), Some(block.role)),
+            None => (block.source.blank(), Some(block.role)),
         }),
         _ => None,
     })

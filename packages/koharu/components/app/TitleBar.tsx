@@ -1,33 +1,36 @@
 'use client'
 
 import * as Sentry from '@sentry/nextjs'
+import { useIsMutating, useMutation } from '@tanstack/react-query'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { FilePlus2, FolderOpen, LoaderCircle, Settings } from 'lucide-react'
+import { BookOpen, FilePlus2, FolderOpen, LoaderCircle, PenLine } from 'lucide-react'
 import Image from 'next/image'
 import { useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AboutDialog } from '@/components/app/AboutDialog'
+import { checkForUpdates } from '@/components/app/Updater'
 import { useMacOS, WindowControls } from '@/components/app/WindowChrome'
 import { NormalizeInkDialog } from '@/components/editor/NormalizeInkDialog'
-import { call, dispatch } from '@/lib/backend'
-import { useCommand, useImportPages, usePage, useProject } from '@/lib/queries'
+import { send, useCommand, useImportPages, usePage, useProject } from '@/lib/queries'
 import { deleteSelection } from '@/lib/scene'
+import { shortcutLabel, shortcuts } from '@/lib/shortcuts'
 import { useKoharuStore } from '@/lib/store'
-import { commands } from '@koharu/ipc/protocol'
+import { commands, type PageId } from '@koharu/ipc/protocol'
 import {
   Menubar,
-  MenubarCheckboxItem as UiMenubarCheckboxItem,
-  MenubarContent as UiMenubarContent,
-  MenubarItem as UiMenubarItem,
+  MenubarCheckboxItem,
+  MenubarContent,
+  MenubarItem,
   MenubarMenu,
-  MenubarSeparator as UiMenubarSeparator,
-  MenubarShortcut as UiMenubarShortcut,
+  MenubarSeparator,
+  MenubarShortcut,
   MenubarSub,
   MenubarSubContent,
   MenubarSubTrigger,
   MenubarTrigger as UiMenubarTrigger,
 } from '@koharu/ui/components/menubar'
+import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
 import { cn } from '@koharu/ui/lib/utils'
 
 export function TitleBar() {
@@ -41,30 +44,26 @@ export function TitleBar() {
   const page = project ? (pageQuery.data ?? null) : null
   const pageNumber = page ? pages.findIndex((candidate) => candidate.id === page.id) + 1 : 0
   const history = project?.history
+  const original = useKoharuStore((state) => state.original)
+  const setOriginal = useKoharuStore((state) => state.setOriginal)
   const historyOpen = useKoharuStore((state) => state.historyOpen)
   const setHistoryOpen = useKoharuStore((state) => state.setHistoryOpen)
   const selectedLayers = useKoharuStore((state) => state.selectedLayers)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
+  const selectedPages = useKoharuStore((state) => state.selectedPages)
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
+  const settingsOpen = useKoharuStore((state) => state.settingsOpen)
+  const reading = useKoharuStore((state) => state.reading)
+  const setReading = useKoharuStore((state) => state.setReading)
   const { importPages, importing } = useImportPages()
   const { run: relinkOriginals, busy: relinking } = useCommand(
     ['relink-originals'],
     commands.relinkOriginals,
     'linked.relink',
   )
-  const { run: exportProject, busy: exporting } = useCommand(
-    ['export-project'],
-    commands.export,
-    'menu.export',
-  )
-
-  const psdLabels = {
-    background: t('psd.background'),
-    cleanup: t('psd.cleanup'),
-    outline: t('psd.outline'),
-  }
-
-  const closeProject = () => void call(commands.close).catch(() => undefined)
+  const updateCheck = useMutation({ mutationFn: () => checkForUpdates(true) })
+  // The selection keeps a page an undo or an agent took away.
+  const exportable = pages.map(({ id }) => id).filter((id) => selectedPages.includes(id))
 
   /** Sentry's feedback form, in the interface's language; it leaves the page when it closes. */
   const sendFeedback = async () => {
@@ -113,8 +112,8 @@ export function TitleBar() {
               className='pointer-events-none'
               src='/icon.png'
               alt='Koharu'
-              width={17}
-              height={17}
+              width={16}
+              height={16}
               draggable={false}
               priority
             />
@@ -125,15 +124,11 @@ export function TitleBar() {
             <MenubarTrigger>{t('menu.file')}</MenubarTrigger>
             <MenubarContent>
               <MenubarSub>
-                <MenubarSubTrigger
-                  disabled={!project || importing}
-                  aria-busy={importing}
-                  className='min-h-8 gap-1.5 px-2 py-1 text-xs'
-                >
+                <MenubarSubTrigger disabled={!project || importing} aria-busy={importing}>
                   {importing && <LoaderCircle className='animate-spin' aria-hidden='true' />}
                   {importing ? t('navigator.importing') : t('menu.import')}
                 </MenubarSubTrigger>
-                <MenubarSubContent className='min-w-40 p-1'>
+                <MenubarSubContent>
                   <MenubarItem disabled={importing} onClick={() => importPages('files')}>
                     <FilePlus2 />
                     {t('navigator.importFiles')}
@@ -166,44 +161,18 @@ export function TitleBar() {
                   </MenubarSubContent>
                 </MenubarSub>
               )}
-              <MenubarSub>
-                <MenubarSubTrigger
-                  disabled={!project || pages.length === 0 || exporting}
-                  aria-busy={exporting}
-                  className='min-h-8 gap-1.5 px-2 py-1 text-xs'
-                >
-                  {exporting && <LoaderCircle className='animate-spin' aria-hidden='true' />}
-                  {t('menu.export')}
-                </MenubarSubTrigger>
-                <MenubarSubContent className='min-w-40 p-1'>
-                  {(['png', 'psd', 'cbz'] as const).map((format) => (
-                    <MenubarItem
-                      key={format}
-                      disabled={exporting}
-                      onClick={() => exportProject(format, psdLabels)}
-                    >
-                      {format.toUpperCase()}…
-                    </MenubarItem>
-                  ))}
-                  <MenubarItem
-                    disabled={exporting}
-                    onClick={() =>
-                      exportProject({ zip: { suffix: t('menu.zipSuffix') } }, psdLabels)
-                    }
-                  >
-                    {t('menu.exportJpegZip')}
-                  </MenubarItem>
-                </MenubarSubContent>
-              </MenubarSub>
+              <ExportMenu label='menu.export' pages={null} disabled={pages.length === 0} />
+              <ExportMenu
+                label='menu.exportSelected'
+                pages={exportable}
+                disabled={exportable.length === 0}
+              />
               <MenubarSeparator />
-              <MenubarItem disabled={!project} onClick={closeProject}>
+              <MenubarItem disabled={!project} onClick={() => send(commands.close)}>
                 {t('menu.closeProject')}
               </MenubarItem>
               <MenubarSeparator />
-              <MenubarItem onClick={() => setSettingsOpen(true)}>
-                <Settings />
-                {t('menu.settings')}
-              </MenubarItem>
+              <MenubarItem onClick={() => setSettingsOpen(true)}>{t('menu.settings')}</MenubarItem>
             </MenubarContent>
           </MenubarMenu>
 
@@ -212,17 +181,17 @@ export function TitleBar() {
             <MenubarContent>
               <MenubarItem
                 disabled={!history || history.current === 0}
-                onClick={() => dispatch(commands.undo)}
+                onClick={() => send(commands.undo)}
               >
                 {t('menu.undo')}
-                <MenubarShortcut>Ctrl+Z</MenubarShortcut>
+                <MenubarShortcut>{shortcutLabel(shortcuts.undo)}</MenubarShortcut>
               </MenubarItem>
               <MenubarItem
                 disabled={!history || history.current >= history.steps.length}
-                onClick={() => dispatch(commands.redo)}
+                onClick={() => send(commands.redo)}
               >
                 {t('menu.redo')}
-                <MenubarShortcut>Ctrl+Shift+Z</MenubarShortcut>
+                <MenubarShortcut>{shortcutLabel(shortcuts.redo)}</MenubarShortcut>
               </MenubarItem>
               <MenubarSeparator />
               <MenubarItem
@@ -230,21 +199,21 @@ export function TitleBar() {
                 onClick={() => selectLayers(page?.layers.map((layer) => layer.id) ?? [])}
               >
                 {t('menu.selectAllLayers')}
-                <MenubarShortcut>Ctrl+A</MenubarShortcut>
+                <MenubarShortcut>{shortcutLabel(shortcuts.selectAll)}</MenubarShortcut>
               </MenubarItem>
               <MenubarItem
                 disabled={selectedLayers.length === 0}
                 variant='destructive'
-                onClick={() => dispatch(deleteSelection, selectedLayers, page?.layers ?? [])}
+                onClick={() => send(deleteSelection, selectedLayers, page?.layers ?? [])}
               >
                 {t('menu.delete')}
-                <MenubarShortcut>Del</MenubarShortcut>
+                <MenubarShortcut>{shortcutLabel(shortcuts.delete)}</MenubarShortcut>
               </MenubarItem>
               <MenubarSeparator />
               <MenubarItem
                 disabled={!project}
                 onClick={() =>
-                  dispatch(commands.edit, {
+                  send(commands.edit, {
                     label: t('menu.resizeDialogue'),
                     ops: [{ op: 'resize_dialogue' }],
                   })
@@ -261,7 +230,7 @@ export function TitleBar() {
                     <MenubarItem
                       key={choice}
                       onClick={() =>
-                        dispatch(commands.edit, {
+                        send(commands.edit, {
                           label: `${t('menu.projectLatinOrientation')} · ${t(`inspector.${choice}`)}`,
                           ops: [
                             {
@@ -284,7 +253,7 @@ export function TitleBar() {
                 {t('ink.title')}…
               </MenubarItem>
               {/* Frees the GPU, as Photoshop's Edit → Purge frees memory. */}
-              <MenubarItem onClick={() => dispatch(commands.unload)}>
+              <MenubarItem onClick={() => send(commands.unload)}>
                 {t('menu.unloadModels')}
               </MenubarItem>
             </MenubarContent>
@@ -293,10 +262,19 @@ export function TitleBar() {
           <MenubarMenu>
             <MenubarTrigger>{t('menu.view')}</MenubarTrigger>
             <MenubarContent>
-              <MenubarItem disabled={!page} onClick={() => dispatch(commands.fit)}>
+              <MenubarItem disabled={!page} onClick={() => send(commands.fit)}>
                 {t('menu.fit')}
-                <MenubarShortcut>Ctrl+0</MenubarShortcut>
+                <MenubarShortcut>{shortcutLabel(shortcuts.fit)}</MenubarShortcut>
               </MenubarItem>
+              <MenubarCheckboxItem
+                disabled={!page}
+                checked={original}
+                onCheckedChange={setOriginal}
+                closeOnClick
+              >
+                {t('menu.original')}
+                <MenubarShortcut>{shortcutLabel(shortcuts.original)}</MenubarShortcut>
+              </MenubarCheckboxItem>
               <MenubarCheckboxItem
                 disabled={!page}
                 checked={historyOpen}
@@ -312,21 +290,32 @@ export function TitleBar() {
             <MenubarTrigger>{t('menu.help')}</MenubarTrigger>
             <MenubarContent>
               <MenubarItem
-                onClick={() => void openUrl('https://discord.gg/mHvHkxGnUY').catch(() => undefined)}
-              >
-                {t('menu.discord')}
-              </MenubarItem>
-              <MenubarItem
                 onClick={() =>
                   void openUrl('https://github.com/koharu-rs/koharu').catch(() => undefined)
                 }
               >
                 {t('menu.github')}
               </MenubarItem>
+              <MenubarItem
+                onClick={() => void openUrl('https://discord.gg/mHvHkxGnUY').catch(() => undefined)}
+              >
+                {t('menu.discord')}
+              </MenubarItem>
+              <MenubarSeparator />
+              <MenubarItem
+                onClick={() =>
+                  void openUrl('https://github.com/sponsors/mayocream').catch(() => undefined)
+                }
+              >
+                {t('menu.donate')}
+              </MenubarItem>
               <MenubarItem onClick={() => void sendFeedback().catch(() => undefined)}>
                 {t('menu.feedback')}
               </MenubarItem>
               <MenubarSeparator />
+              <MenubarItem disabled={updateCheck.isPending} onClick={() => updateCheck.mutate()}>
+                {t('menu.checkForUpdates')}
+              </MenubarItem>
               <MenubarItem onClick={() => setAboutOpen(true)}>{t('menu.about')}</MenubarItem>
             </MenubarContent>
           </MenubarMenu>
@@ -349,6 +338,30 @@ export function TitleBar() {
           )}
         </div>
 
+        {project && !settingsOpen && (
+          <ToggleGroup
+            value={[reading ? 'read' : 'edit']}
+            onValueChange={([next]) => next && setReading(next === 'read')}
+            aria-label={t('reader.mode')}
+            className='relative z-10 mr-2 shrink-0 rounded-md border border-input bg-background p-0.5'
+          >
+            {(
+              [
+                ['read', BookOpen, t('reader.read')],
+                ['edit', PenLine, t('reader.edit')],
+              ] as const
+            ).map(([value, Icon, label]) => (
+              <ToggleGroupItem
+                key={value}
+                value={value}
+                className='h-6 gap-1 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+              >
+                <Icon className='size-3' />
+                {label}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        )}
         {!macOS && <WindowControls />}
       </header>
       {inkOpen && project && (
@@ -364,6 +377,52 @@ export function TitleBar() {
   )
 }
 
+/** The formats the pages go out in, all of them when `pages` is null. One export runs at a time. */
+function ExportMenu({
+  label,
+  pages,
+  disabled,
+}: {
+  label: 'menu.export' | 'menu.exportSelected'
+  pages: PageId[] | null
+  disabled: boolean
+}) {
+  const { t } = useTranslation()
+  const { run, busy } = useCommand(['export', label], commands.export, label)
+  const exporting = useIsMutating({ mutationKey: ['export'] }) > 0
+  const psdLabels = {
+    background: t('psd.background'),
+    cleanup: t('psd.cleanup'),
+    outline: t('psd.outline'),
+  }
+
+  return (
+    <MenubarSub>
+      <MenubarSubTrigger disabled={disabled || exporting} aria-busy={busy}>
+        {busy && <LoaderCircle className='animate-spin' aria-hidden='true' />}
+        {t(label)}
+      </MenubarSubTrigger>
+      <MenubarSubContent>
+        {(['png', 'psd', 'cbz', 'pdf'] as const).map((format) => (
+          <MenubarItem
+            key={format}
+            disabled={exporting}
+            onClick={() => run(pages, format, psdLabels)}
+          >
+            {format.toUpperCase()}…
+          </MenubarItem>
+        ))}
+        <MenubarItem
+          disabled={exporting}
+          onClick={() => run(pages, { zip: { suffix: t('menu.zipSuffix') } }, psdLabels)}
+        >
+          {t('menu.exportJpegZip')}
+        </MenubarItem>
+      </MenubarSubContent>
+    </MenubarSub>
+  )
+}
+
 function MenubarTrigger({ className, ...props }: ComponentProps<typeof UiMenubarTrigger>) {
   return (
     <UiMenubarTrigger
@@ -374,44 +433,4 @@ function MenubarTrigger({ className, ...props }: ComponentProps<typeof UiMenubar
       {...props}
     />
   )
-}
-
-function MenubarContent({ className, ...props }: ComponentProps<typeof UiMenubarContent>) {
-  return <UiMenubarContent className={cn('min-w-44 p-1', className)} {...props} />
-}
-
-function MenubarItem({ className, ...props }: ComponentProps<typeof UiMenubarItem>) {
-  return (
-    <UiMenubarItem
-      className={cn(
-        "min-h-8 gap-1.5 px-2 py-1 text-xs [&_svg:not([class*='size-'])]:size-3.5",
-        className,
-      )}
-      {...props}
-    />
-  )
-}
-
-/** Its text in line with the other items', and its check where their shortcuts go. */
-function MenubarCheckboxItem({
-  className,
-  ...props
-}: ComponentProps<typeof UiMenubarCheckboxItem>) {
-  return (
-    <UiMenubarCheckboxItem
-      className={cn(
-        'min-h-8 pr-7 pl-2 text-xs [&>span:first-child]:right-2 [&>span:first-child]:left-auto',
-        className,
-      )}
-      {...props}
-    />
-  )
-}
-
-function MenubarShortcut({ className, ...props }: ComponentProps<typeof UiMenubarShortcut>) {
-  return <UiMenubarShortcut className={cn('text-[11px]', className)} {...props} />
-}
-
-function MenubarSeparator({ className, ...props }: ComponentProps<typeof UiMenubarSeparator>) {
-  return <UiMenubarSeparator className={cn('my-0.5', className)} {...props} />
 }

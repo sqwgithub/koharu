@@ -1,9 +1,10 @@
 //! Lines fitted to a text's room: at its size when they fit, or in a best-fit
 //! frame at the largest scale above it that fits; else, as the frame allows,
 //! at the largest scale down to half that fits with whole words, then at half
-//! with a path's inset halved, then hyphenated, and a best-fit text below half
-//! as it last broke until it fits. A word is never split without a hyphen:
-//! what still doesn't fit runs past its room whole.
+//! with a path's inset halved, unless one hyphen keeps the text a tenth
+//! larger, then hyphenated, and a best-fit text below half as it last
+//! broke until it fits. A word is never split without a hyphen: what still
+//! doesn't fit runs past its room, hyphenated where that runs it less far.
 
 use std::ops::{Range, RangeInclusive};
 
@@ -13,7 +14,7 @@ use kurbo::Rect;
 use super::{
     breaks::{Break, Breaking, Segment},
     lines::{self, Balance},
-    room::{self, Outline, Room, Spans, fills, physical, shrinks},
+    room::{self, Outline, Room, Spans, fills, logical, physical, shrinks},
     style::Styled,
 };
 
@@ -21,6 +22,12 @@ use super::{
 /// it shrinks to, bounds that only text no room limits, such as one with no
 /// line height, or a room too small for anything, reaches.
 const CEILING: f32 = 256.0;
+
+/// Whole words drawn at less of their size than this take a hyphen when that
+/// makes them `GAIN` times larger: under it a text looks smaller than its
+/// neighbours.
+const SMALL: f32 = 0.9;
+const GAIN: f32 = 1.1;
 
 /// Lines placed at one scale.
 #[derive(Clone, Debug)]
@@ -41,8 +48,17 @@ pub(super) struct PlacedLine {
     /// The line box along the block axis.
     pub top: f32,
     pub pitch: f32,
+    /// How much of the box, at its top, is leading its ruby added.
+    pub lead: f32,
     /// The paragraph ends with this line.
     pub last: bool,
+}
+
+impl PlacedLine {
+    /// Its box without the leading its ruby added: its top and pitch.
+    pub(super) fn letters(&self) -> (f32, f32) {
+        (self.top + self.lead, self.pitch - self.lead)
+    }
 }
 
 /// `styled`'s segments and its lines in `room`, the segments broken as
@@ -63,9 +79,11 @@ pub(super) fn fit(
         return (words, placed);
     }
     // Shrinking stops at half the set size. Whole words shrink first, as
-    // Comicraft avoids a hyphen whenever it can.
+    // Comicraft avoids a hyphen whenever it can, and at the floor a balloon's
+    // margin narrows to half, short of letters on its border, which read as
+    // cut off.
     let floor = if shrinks(&styled.frame) { 0.5 } else { 1.0 };
-    let placed = largest_fit(
+    let mut placed = largest_fit(
         floor,
         |scale| overflows(styled, room, &words, scale),
         |scale| match scale == 1.0 {
@@ -74,28 +92,48 @@ pub(super) fn fit(
             false => place(styled, room, &words, scale),
         },
     );
-    if !placed.overflowed {
-        return (words, placed);
-    }
-    // At the floor, a balloon's margin narrows to half, before a hyphen and
-    // short of letters on its border, which read as cut off; then words
-    // hyphenate, where the fewest need it, as text whose language hyphenates
-    // does, vertical too; CJK breaks between characters already.
-    let (placed, inset) = match room {
+    let inset = match room {
         Room::Path {
             outline,
             anchor,
             inset,
-        } => {
+        } if placed.overflowed => {
             let inset = inset / 2.0;
-            let narrowed = in_path(styled, &words, floor, outline, *anchor, inset).place();
-            if !narrowed.overflowed {
-                return (words, narrowed);
-            }
-            (narrowed, Some((outline, *anchor, inset)))
+            placed = in_path(styled, &words, floor, outline, *anchor, inset).place();
+            Some((outline, *anchor, inset))
         }
-        Room::Point | Room::Box { .. } => (placed, None),
+        _ => None,
     };
+    // A hyphen is the lesser evil where a long word would leave the text
+    // small, but only one: a narrow balloon's text took four to grow a tenth.
+    if styled.hyphenation.is_some()
+        && shrinks(&styled.frame)
+        && (placed.overflowed || placed.scale < SMALL)
+    {
+        let least = match placed.overflowed {
+            true => floor,
+            false => GAIN * placed.scale,
+        };
+        let halves = segments(Breaking::Halves);
+        let halved = largest_fit(
+            least,
+            |scale| overflows(styled, room, &halves, scale),
+            |scale| {
+                let mut placed = place(styled, room, &halves, scale);
+                placed.overflowed |= hyphens(&halves, &placed) > 1;
+                placed
+            },
+        );
+        if !halved.overflowed {
+            return (halves, halved);
+        }
+    }
+    if !placed.overflowed {
+        return (words, placed);
+    }
+    // Then words hyphenate at the floor, where the fewest need it, as text
+    // whose language hyphenates does, vertical too; CJK breaks between
+    // characters already.
     let at = |segments: &[Segment], scale: f32| match inset {
         Some((outline, anchor, inset)) => {
             in_path(styled, segments, scale, outline, anchor, inset).place()
@@ -109,7 +147,7 @@ pub(super) fn fit(
             if !hyphenated.overflowed {
                 return (hyphens, hyphenated);
             }
-            Some(hyphens)
+            Some((hyphens, hyphenated))
         }
         None => None,
     };
@@ -117,7 +155,7 @@ pub(super) fn fit(
     // shrinks on, as it last broke, until its room holds it, as far below
     // its size as it may grow above.
     if fills(&styled.frame) {
-        let segments = hyphens.unwrap_or(words);
+        let segments = hyphens.map_or(words, |(hyphens, _)| hyphens);
         let sure = |scale: f32| match inset {
             Some((outline, anchor, inset)) => {
                 let (fewest, most) =
@@ -133,18 +171,43 @@ pub(super) fn fit(
         );
         return (segments, shrunk);
     }
-    // Nothing fits: the words run past their room whole, centred, into its
-    // margin first.
-    (words, placed)
+    // Nothing fits: the text runs past its room, centred, into its margin
+    // first, and hyphenated when that keeps it nearer the room, as a word too
+    // long for a narrow balloon reads better broken than running over art.
+    let past = |segments: &[Segment], placed: &Placed| {
+        let frame = logical(styled.vertical).transform_rect_bbox(placed.frame);
+        placed
+            .lines
+            .iter()
+            .map(|line| {
+                let along = lines::length(segments, line.segments.clone(), placed.scale);
+                let across =
+                    (frame.y0 as f32 - line.top).max(line.top + line.pitch - frame.y1 as f32);
+                (along - line.room).max(across)
+            })
+            .fold(0.0, f32::max)
+    };
+    match hyphens {
+        Some((hyphens, hyphenated)) if past(&hyphens, &hyphenated) < past(&words, &placed) => {
+            (hyphens, hyphenated)
+        }
+        _ => (words, placed),
+    }
 }
 
 /// The largest scale above 1 at which `segments`, which fit at 1 as `set`,
 /// still fit, breaking between words only: the scale doubles until they
 /// don't, then the gap is halved as shrinking halves it. A word that outgrows
-/// its line ends the growth rather than being hyphenated.
+/// its line ends the growth rather than being hyphenated, a drawn-out sound
+/// too, which breaks only where its set size needs it.
 fn grow(styled: &Styled, room: &Room, segments: &[Segment], set: Placed) -> Placed {
     let overflows = |scale| overflows(styled, room, segments, scale);
-    let at = |scale| place(styled, room, segments, scale);
+    let set_hyphens = hyphens(segments, &set);
+    let at = |scale| {
+        let mut placed = place(styled, room, segments, scale);
+        placed.overflowed |= hyphens(segments, &placed) > set_hyphens;
+        placed
+    };
     let (mut low, mut best) = (1.0, set);
     while low < CEILING {
         let high = low * 2.0;
@@ -158,6 +221,17 @@ fn grow(styled: &Styled, room: &Room, segments: &[Segment], set: Placed) -> Plac
         }
     }
     best
+}
+
+/// How many of `placed`'s lines of `segments` end in a hyphen.
+fn hyphens(segments: &[Segment], placed: &Placed) -> usize {
+    (placed.lines.iter())
+        .filter(|line| {
+            !line.last
+                && (line.segments.clone().last())
+                    .is_some_and(|at| segments[at].after == Break::Hyphen)
+        })
+        .count()
 }
 
 /// The largest scale from 1 down to `floor` at which `at` fits the text, else
@@ -255,9 +329,19 @@ fn place(styled: &Styled, room: &Room, segments: &[Segment], scale: f32) -> Plac
     }
 }
 
-/// A line's pitch: its largest size, scaled, times the line height.
-fn pitch(segments: &[Segment], scale: f32, line_height: f32) -> f32 {
-    segments.iter().map(|s| s.size).fold(0.0, f32::max) * scale * line_height
+/// A line's pitch, and how much of it is leading its ruby added: its largest
+/// size, scaled, times the line height, and as CSS adds leading to a line with
+/// ruby, enough that its ruby would clear the letters of a line of the same
+/// above it.
+fn pitch(segments: &[Segment], scale: f32, line_height: f32) -> (f32, f32) {
+    let largest = |of: fn(&Segment) -> f32| segments.iter().map(of).fold(0.0, f32::max);
+    let size = largest(|segment| segment.size);
+    let set = size * line_height;
+    let lead = match largest(|segment| segment.ruby) {
+        0.0 => 0.0,
+        rise => (rise + size * 0.5 - set).max(0.0),
+    };
+    ((set + lead) * scale, lead * scale)
 }
 
 /// Point text: each paragraph on one line, as long as the longest, lines
@@ -300,7 +384,7 @@ fn boxed(
     let total: f32 = lines
         .lines
         .iter()
-        .map(|range| pitch(&segments[range.clone()], scale, styled.line_height))
+        .map(|range| pitch(&segments[range.clone()], scale, styled.line_height).0)
         .sum();
     let (v0, v1) = (bounds.y0 as f32, bounds.y1 as f32);
     let (frame_v0, frame_v1) = match (grow, anchor) {
@@ -365,8 +449,8 @@ fn stack(
     for range in lines {
         let pitch = pitch(&segments[range.clone()], scale, styled.line_height);
         placed.push(line(segments, range, start, room, top, pitch));
-        top += pitch;
-        total += pitch;
+        top += pitch.0;
+        total += pitch.0;
     }
     (placed, total)
 }
@@ -377,7 +461,7 @@ fn line(
     start: f32,
     room: f32,
     top: f32,
-    pitch: f32,
+    (pitch, lead): (f32, f32),
 ) -> PlacedLine {
     let last = range
         .end
@@ -389,6 +473,7 @@ fn line(
         room,
         top,
         pitch,
+        lead,
         last,
     }
 }
@@ -405,6 +490,7 @@ struct InPath<'a> {
     edge: Option<Side>,
     balance: Balance,
     pitch: f32,
+    lead: f32,
     air: f32,
     frame: Rect,
 }
@@ -430,6 +516,7 @@ fn in_path<'a>(
     // does by its first paragraph's direction.
     let rtl = !styled.vertical
         && unicode_bidi::get_base_direction(styled.text.as_str()) == unicode_bidi::Direction::Rtl;
+    let (pitch, lead) = pitch(segments, scale, styled.line_height);
     InPath {
         segments,
         scale,
@@ -445,7 +532,8 @@ fn in_path<'a>(
         } else {
             Balance::Even
         },
-        pitch: pitch(segments, scale, styled.line_height).max(0.01),
+        pitch: pitch.max(0.01),
+        lead,
         air: size * scale * inset,
         frame: physical(
             styled.vertical,
@@ -459,19 +547,15 @@ fn in_path<'a>(
 
 impl InPath<'_> {
     /// Every line count the path's block extent holds is tried, and the
-    /// cheapest count that fits wins; when none fits, the least overflowing,
-    /// the fewer lines on a tie.
+    /// cheapest count that fits wins; when none fits, the text runs past the
+    /// outline across its lines, as a box's text runs past its foot, rather
+    /// than along them past its sides, where a narrow balloon's lines had
+    /// stuck out on both.
     fn place(&self) -> Placed {
         let (fewest, most) = self.counts();
-        // Fewer lines than `fewest` overflow, so they're tried only when no
-        // more fit.
         match self.best(fewest..=most) {
             Some((_, placed)) if !placed.overflowed => placed,
-            later => match (self.best(1..=most.min(fewest - 1)), later) {
-                (Some(earlier), Some(later)) if later.0 < earlier.0 => later.1,
-                (Some((_, placed)), _) | (None, Some((_, placed))) => placed,
-                (None, None) => self.overflowing(),
-            },
+            _ => self.overflowing(),
         }
     }
 
@@ -706,7 +790,7 @@ impl InPath<'_> {
                     start,
                     room,
                     top + pitch * at as f32,
-                    pitch,
+                    (pitch, self.lead),
                 )
             })
             .collect();
@@ -720,18 +804,27 @@ impl InPath<'_> {
             },
         ))
     }
-    /// The text when no line count holds it: in the middle line's widest
-    /// span, or the bounds, running past the outline as overflowing box text
-    /// does.
+    /// The text when no line count holds it: in the widest span a line's band
+    /// across the outline reaches, less the air at its ends, or the bounds,
+    /// running past the outline as overflowing box text does. The middle
+    /// line's span, narrower in a balloon pinched there, had kept a word whole
+    /// past its sides that its widest held in two lines.
     fn overflowing(&self) -> Placed {
         let (bounds, pitch, air) = (self.outline.bounds, self.pitch, self.air);
         let middle = (bounds.y0 + bounds.y1) * 0.5;
-        let band = self.outline.band(
-            middle - f64::from(pitch) * 0.5,
-            middle + f64::from(pitch) * 0.5,
-        );
-        let (start, end) = room::axis(std::slice::from_ref(&band))
-            .and_then(|axis| room::reach(&band, axis))
+        let step = f64::from(pitch) * 0.5;
+        let bands = ((bounds.height() - f64::from(pitch)) / step)
+            .floor()
+            .max(0.0) as usize;
+        let (start, end) = (0..=bands)
+            .filter_map(|at| {
+                let v0 = bounds.y0 + step * at as f64;
+                let band = self.outline.band(v0, v0 + f64::from(pitch));
+                room::axis(std::slice::from_ref(&band)).and_then(|axis| room::reach(&band, axis))
+            })
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+            .map(|(start, end)| (start + f64::from(air), end - f64::from(air)))
+            .filter(|(start, end)| end > start)
             .unwrap_or((bounds.x0, bounds.x1));
         let room = (end - start) as f32;
         let lines = lines::break_lines(self.segments, self.scale, Balance::Even, None, |_| room)
@@ -755,7 +848,7 @@ impl InPath<'_> {
                         start as f32,
                         room,
                         top + pitch * at as f32,
-                        pitch,
+                        (pitch, self.lead),
                     )
                 })
                 .collect(),
@@ -784,6 +877,7 @@ mod tests {
             after,
             punctuation: false,
             size: 10.0,
+            ruby: 0.0,
         }
     }
 
@@ -804,6 +898,7 @@ mod tests {
                 hyphenation: Some(Lang::English),
                 chinese: false,
                 frame,
+                ruby: Vec::new(),
             },
             room,
         ))
@@ -827,7 +922,9 @@ mod tests {
     fn long(breaking: Breaking) -> Vec<Segment> {
         match breaking {
             Breaking::Words => vec![word(150.0, Break::End)],
-            Breaking::Hyphens => vec![word(75.0, Break::Hyphen), word(75.0, Break::End)],
+            Breaking::Halves | Breaking::Hyphens => {
+                vec![word(75.0, Break::Hyphen), word(75.0, Break::End)]
+            }
         }
     }
 
@@ -857,6 +954,40 @@ mod tests {
     }
 
     #[test]
+    fn a_balloon_s_text_too_long_for_it_runs_past_its_top_and_foot_not_its_sides() -> Result<()> {
+        // Eight words 25 long at their set size in a balloon 60 wide and 40
+        // tall, whose margin leaves lines 40 long: a word to a line.
+        let frame: Frame = serde_json::from_value(serde_json::json!({
+            "path": {"path": "M0 0 L60 0 L60 40 L0 40 Z", "fit": "none", "anchor": "center"}
+        }))?;
+        let styled = Styled {
+            text: String::new(),
+            spans: Vec::new(),
+            vertical: false,
+            align: Align::Center,
+            line_height: 1.2,
+            hyphenation: None,
+            chinese: false,
+            frame: frame.clone(),
+            ruby: Vec::new(),
+        };
+        let mut words = vec![word(25.0, Break::Normal); 7];
+        words.push(word(25.0, Break::End));
+        let (segments, placed) = fit(&styled, &Room::new(&frame, false), false, |_| words.clone());
+        assert!(placed.overflowed);
+        assert_eq!(placed.lines.len(), 8);
+        for line in &placed.lines {
+            let used = lines::length(&segments, line.segments.clone(), placed.scale);
+            assert!(
+                used <= line.room && line.room <= 60.0,
+                "{used} in {}",
+                line.room
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lines_aligned_to_a_balloon_s_edge_start_together_inside_it() -> Result<()> {
         // Twelve words 30 long in a circle 200 across.
         let frame: Frame = serde_json::from_value(serde_json::json!({
@@ -872,6 +1003,7 @@ mod tests {
             hyphenation: None,
             chinese: false,
             frame: frame.clone(),
+            ruby: Vec::new(),
         };
         let mut words = vec![word(30.0, Break::Normal); 11];
         words.push(word(30.0, Break::End));
@@ -916,6 +1048,7 @@ mod tests {
             hyphenation: None,
             chinese: true,
             frame: frame.clone(),
+            ruby: Vec::new(),
         };
         let character = |after| Segment {
             range: 0..0,
@@ -926,6 +1059,7 @@ mod tests {
             after,
             punctuation: false,
             size: 21.0,
+            ruby: 0.0,
         };
         let mut characters = vec![character(Break::Normal); 9];
         characters.push(character(Break::End));
@@ -944,16 +1078,50 @@ mod tests {
     }
 
     #[test]
+    fn a_text_takes_one_hyphen_and_only_where_that_makes_it_a_tenth_larger() -> Result<()> {
+        // In a box 90 wide it fits whole at 0.6 of its size, and its halves
+        // at theirs.
+        let (styled, room) = in_box(90.0, 100.0, "shrink")?;
+        let (segments, placed) = fit(&styled, &room, false, long);
+        assert_eq!((segments.len(), placed.scale), (2, 1.0));
+        // In one 140 wide it fits whole above nine tenths.
+        let (styled, room) = in_box(140.0, 100.0, "shrink")?;
+        let (segments, placed) = fit(&styled, &room, false, long);
+        assert_eq!(segments.len(), 1);
+        assert!((0.93..0.94).contains(&placed.scale), "{}", placed.scale);
+        // In one 90 wide and 15 tall, a line of it at 0.6 is 7.2 tall and
+        // two of its halves fit at 0.625, not a tenth larger.
+        let (styled, room) = in_box(90.0, 15.0, "shrink")?;
+        let (segments, placed) = fit(&styled, &room, false, long);
+        assert_eq!(segments.len(), 1);
+        assert!((0.59..=0.6).contains(&placed.scale), "{}", placed.scale);
+        // Two such words, which grow only with a hyphen each, stay whole.
+        let (styled, room) = in_box(90.0, 100.0, "shrink")?;
+        let (segments, placed) = fit(&styled, &room, false, |breaking| {
+            let mut first = long(breaking);
+            if let Some(last) = first.last_mut() {
+                last.after = Break::Normal;
+            }
+            [first, long(breaking)].concat()
+        });
+        assert_eq!(segments.len(), 2);
+        assert!((0.59..=0.6).contains(&placed.scale), "{}", placed.scale);
+        Ok(())
+    }
+
+    #[test]
     fn a_vertical_latin_word_too_long_for_its_column_at_half_size_hyphenates() -> Result<()> {
         // Sideways Latin down a column 60 long, whose one word is 75 long at
-        // half size.
+        // half size, and whose halves with a hyphen are 60 long at three
+        // quarters.
         let (styled, room) = in_box(60.0, 100.0, "shrink")?;
         let styled = Styled {
             vertical: true,
             ..styled
         };
         let (segments, placed) = fit(&styled, &room, false, long);
-        assert_eq!((segments.len(), placed.scale), (2, 0.5));
+        assert_eq!(segments.len(), 2);
+        assert!((0.74..=0.75).contains(&placed.scale), "{}", placed.scale);
         Ok(())
     }
 }

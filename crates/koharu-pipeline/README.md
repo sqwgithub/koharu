@@ -23,7 +23,7 @@ only.
 |---|---|---|
 | the project, or some pages | any of detect, recognize, inpaint, and translate | one click; detection again with new thresholds |
 | some blocks | recognize, inpaint, and translate | reading a block you drew; translating again after fixing a line |
-| a painted area | inpaint, with an optional prompt | the remove brush, as Photoshop's Content-Aware Fill [Photoshop Content-Aware Fill] and Generative Fill [Photoshop Generative Fill] fill a selection |
+| a painted area | inpaint, with an optional prompt, onto a raster or a clean-up it names, or a new raster | the remove brush, as Photoshop's Content-Aware Fill [Photoshop Content-Aware Fill] and Generative Fill [Photoshop Generative Fill] fill a selection |
 
 - **A run starts fresh.** It runs every stage it's given on everything it
   names, replacing what's there. To go on with an unfinished chapter, run the
@@ -31,8 +31,10 @@ only.
 - **A stage never runs another.** A stage with nothing to do, such as
   recognition on a page of artwork, does nothing, and that isn't a failure.
 - **A model can overwrite anything,** the user's own edits included, and undo
-  is the way back. A locked panel, balloon, or block is the exception:
-  detection leaves it.
+  is the way back. A lock is the exception: no stage writes a block that is
+  locked or in a locked layer, and detection leaves a locked layer with the
+  panels and balloons holding it, and adds no second block over a block it
+  leaves.
 - **A request that can't run fails at once**: no stages, detection on blocks, a
   stage other than inpainting on an area, or a page or block the project
   doesn't hold.
@@ -52,12 +54,15 @@ more. Only a stage knows its models.
 |---|---|---|---|
 | detect | Koharu Layout HighRes | the scan | panels, balloons with outlines, and blocks in reading order, in place of the ones there; each block's source frame, tilt, direction, and mask |
 | recognize | Manga OCR AR | the scan inside each block's source frame, with other blocks' glyphs blanked | the source's wording and its language |
-| inpaint | LaMa | the scan, each block's mask, its balloon, and its panel; for an area, the page as drawn without its lettering | the block's clean-up under its mask; for an area, a new raster limited to it by a layer mask |
+| inpaint | LaMa | the scan, each block's mask, its balloon, and its panel; for an area, the page as drawn without its lettering | the block's clean-up under its mask; for an area, that part of the raster or the clean-up it names, whose mask opens there, or a new raster limited to it by a layer mask |
 | translate | Index-Translate 9B | the page's sources in reading order, and with vision the scan | each block's translation: wording, language, and placement |
 
 Every stage also records its C2PA action on the layers it wrote, and detection
 its scores in its own namespace. Detection records each source's size, line
-width, ink as its fill, and outline as its stroke.
+width, ink as its fill, and outline as its stroke. Lettering over art is
+outlined, such as in white around black, and the outline, the tone that lies
+all around what it encloses, isn't its ink: on 28 pages of four works, at most
+half of plain lettering's ink lies so around its counters.
 
 Detection rechecks dark ink left on light balloon paper after masking known
 text boxes. When a large lettering crosses a balloon, its original crop also
@@ -69,14 +74,64 @@ There's no typesetting stage. Placement puts a translation in its room in its
 balloon, or in its source's frame when it's free or a sound effect, and fits it
 `best`, so resizing a balloon reflows the text.
 
-- **Size.** A new translation starts at the page's lettering size, the median
-  of its sources', as a letterer keeps one size for a page's dialogue [Manga
-  balloon basics], with its lines centred, or in Japanese and Chinese
-  started together at the top or the left, as JLREQ aligns a line to its head
-  [JLREQ], and with its source's fill and stroke. A
-  sound effect whose source has no outline gets a stroke a sixteenth of its
-  size, black around a light fill and white around any other, which keeps it
-  legible over art.
+- **Size.** A letterer keeps one size for a page's dialogue [Manga balloon
+  basics]. A page's is the median of the largest its texts' rooms hold in whole
+  words, measured with the renderer, whatever its sources' own. A text that
+  would draw smaller is brought up to it as far as its room allows, and one that
+  fits larger stays so: small text can't be read, and a large line in a large
+  balloon is a shout. One whose lines would span under half its room across
+  them at that size grows toward its source's size, as large as the balloon
+  holds up to it within an eighth of an em of its border, and when its lines
+  still span under half the balloon, past the border until they span half or
+  reach the source's size: a word as wide as a narrow balloon left it mostly
+  empty, where the original shouted, and its source's size whole overfilled
+  tall balloons whose lines it multiplied. Of a chapter's 92 balloon
+  texts, those that looked empty spanned at most 0.38 of their rooms, the rest
+  0.59 or more. A run on some blocks measures the page's other translations
+  too.
+- **Margin.** A balloon's text has a letter's width of air [Comicraft glossary].
+  One under the page's size has as much of it as holds that size, down to half:
+  half holds it 15 to 17% larger, where a line height of 1 rather than 1.2 gives
+  2%.
+- **Free text.** A vertical source's column holds a word or two of a horizontal
+  translation, so its frame widens until it holds the page's size, or a sound
+  effect's its source's when that's smaller: along the lines to two and a half
+  times its width but not past its longer side, then across them to three lines,
+  in its panel and off the page's other texts and balloons. Without that limit a
+  text covered a face beside it. A margin narrows and a frame widens as far as
+  they may before a word is hyphenated to reach the size.
+- **Overflow.** A balloon's text its room still holds under nine tenths of the
+  page's size, as a word wider than a narrow balloon leaves it, keeps the size
+  and runs past the balloon, above and below it rather than past its sides,
+  centred, hyphenated as far as that keeps it nearer, and outlined as text on
+  art is: smaller text stands out among its page's more than text past a
+  balloon's edge. It stays on the page and out of other balloons. A free text
+  doesn't run past its frame, as one still small in its widest, such as a
+  chapter's subtitle under its title, is a smaller text.
+- **Clear of each other.** Last, a free text, a sound effect, or a balloon's
+  text running past it or lifted to its source's size shrinks as far as keeps
+  its lines, grown by an eighth of its size, off the other texts' lines and
+  sources, whose clean-up, drawn over an earlier layer, hid an overflowing
+  letter. Sound effects move first and then free texts, each the largest
+  first, so a balloon's text keeps its size. A free text or sound effect
+  shrinks to half at most, as a quarter drew some at 2 to 4 pixels; a sound
+  effect no size clears takes the size covering least dialogue; a balloon's
+  text shrinks back to what its room holds or the page's size at most. Sound
+  effects filling widened frames had covered balloons' texts and each other. A
+  remark written across the edge of a balloon holding other texts is a free
+  text, as its share of the balloon would be its narrow source box.
+- **Lines** are centred, or in Japanese and Chinese started together at the top
+  or the left, as JLREQ aligns a line to its head [JLREQ].
+- **Fill and stroke** are its source's, the stroke's width in proportion to its
+  size, at most an eighth of it, as a sound effect's measured outline scaled to
+  a size read small from its source had come to a third. One whose source has no
+  outline gets a stroke, black around a light fill and white around any other,
+  which keeps it legible on art, tone, or a balloon's border: a sound effect a
+  sixteenth of its size, and a text an eighth, in a balloon too, where lifted
+  and overflowing texts had lost their letters on tone. On paper of the stroke's
+  colour it can't be seen, and looking for low contrast under the text missed
+  one over foliage and those crossing a panel's border; placement doesn't read
+  the page's pixels.
 - **Direction.** It's vertical only when its source is and the target is
   Japanese or Chinese; any other language runs horizontally, turned by its
   source's tilt.
@@ -85,7 +140,9 @@ balloon, or in its source's frame when it's free or a sound effect, and fits it
 
 A block's mask reaches 3 pixels past its glyphs, or slivers of letter outlines
 stay outside it, but never into another lettering's box, where its clean-up
-would cover the neighbour's translation.
+would cover the neighbour's translation. A glyph two masks take in is the one's
+whose box is nearer it, and the smaller box's inside both, or it would be in
+neither.
 
 For recognized dialogue on near-white balloon paper, inpainting checks partly
 covered ink against the detected glyph size, the source frame and nearby masks.
@@ -101,19 +158,27 @@ mask:
 
 | Tier | When | Fill |
 |---|---|---|
-| one colour | the ring is within 10 levels of its median on average, with no pixel 64 away | the median |
+| one colour | every ring pixel, in its balloon or not, is within 16 levels of their median; or the ring is within 10 levels of its median on average, with no pixel 64 away | the median |
 | a smooth background | the same, after a plane fitted to the ring | Telea's fast marching, ported from OpenCV [OpenCV inpaint] |
 | the model | anything else: lettering crossing its balloon's outline, a line or art against it, screentone, or a ring too small to read | the inpainting model |
 
+The second is read again around each separate piece of the mask, since
+detection can mask a stray piece on other paper or on a balloon's line. What of
+a piece is past its balloon's outline, or is a line or art that goes on outside
+the mask, is left to the model.
+
 The model redraws in windows at the page's own scale, each lettering with 256
 pixels of context around it, merged with the windows it overlaps while the
-merge stays within a megapixel. A window never spans two panels, and only the
-masked pixels come back.
+merge stays within a megapixel. A window never spans two panels.
 
-| Inpainter | Takes a prompt |
-|---|---|
-| LaMa | no |
-| FLUX.3 Klein, Qwen-Image 2.1 Turbo | yes: an area's own, or else the settings' |
+| Inpainter | Redraws | Takes a prompt | Keeps |
+|---|---|---|---|
+| LaMa | the mask | no | the mask's pixels |
+| FLUX.3 Klein, Qwen-Image 2.1 Turbo | the whole window, edited with the window as its reference, the way both models' makers publish editing, since neither ships inpainting [FLUX.3 Klein] [Qwen-Image 2.1] | yes: an area's own, or else the settings' | the window, its colours matched to the original's away from the mask: a block the part within 256 pixels of its lettering, an area all of it |
+
+What a model keeps shows through the mask, as Photoshop keeps a Generative
+Fill result whole on its layer, under a layer mask the user can paint to show
+more of it [Photoshop combine variations].
 
 ## 4. Translation
 
@@ -121,18 +186,26 @@ Translation is one conversation per open project, a turn per page in page
 order, and translating blocks is a turn of the same conversation. Changing the
 model, the target, or the instructions starts a new one.
 
-- **A page** is its texts as a JSON object keyed by reading order, and the
-  answer must keep the keys. A broken answer, a missing key, or a blank
-  translation fails the page, which never enters the history.
-- **An answer copying the page before's** for different texts is asked again
-  without the history it copied.
+- **A page** is its unlocked texts as a JSON object keyed by reading order, and
+  the answer must keep the keys. One still without an answer after it's asked
+  again, or with a blank translation, fails and never enters the history.
+- **A page that got no answer** is asked again by why:
+
+  | Why | Asked again |
+  |---|---|
+  | its answer is broken or misses a key | once, told what's wrong |
+  | its answer copies the page before's for different texts | once, without the history it copied |
+  | its provider blocked it, or its answer, for its content | once, without the history, which may be what's blocked |
+  | it doesn't fit the model's window, or a model that doesn't say its window cut its answer off | once, with the older half of the history dropped |
+  | a local model's answer was cut off, as one that repeats itself is | twice, at 0.4 and 0.8, as Whisper falls back [Whisper]: greedy, it would come out the same |
 - **A text given back unchanged**, such as a copyright line, keeps its own
   lettering: its clean-up is hidden and it gets no translation.
 - **Vision** shows the model the scan, 1,280 pixels on its longer side, ahead
-  of the texts. **Reasoning** lets it think first, and the answer is held to the
-  schema once the thinking ends, at the model's own level unless set, or off.
-  On 16 pages with Index-Translate 9B, neither read better and both cost time,
-  so vision is off and reasoning the model's own unless set.
+  of the texts; a model that reads no images goes without it. **Reasoning** lets
+  it think first, and the answer is held to the schema once the thinking ends,
+  at the model's own level unless set, or off. On 16 pages with Index-Translate
+  9B, neither read better and both cost time, so vision is off and reasoning the
+  model's own unless set.
 - **The history** keeps each page's texts and answer, not its image or the
   model's reasoning, so it grows as it does without them, and a local model
   reuses it from turn to turn.
@@ -156,7 +229,8 @@ model, the target, or the instructions starts a new one.
   again.
 - **One call at a time** on that thread, so peak memory is every loaded model
   plus the largest working set, and running out never depends on timing. A
-  local language model decodes on its own thread beside it.
+  local language model decodes on its own thread beside it, taking turns on the
+  GPU with stable-diffusion.cpp's models on CUDA, and with every model on ROCm.
 - **Pages in flight.** Up to three: one reading its input, one on the model,
   and one writing its result.
 - **Order.** A run is a graph of its pages' stages: detection before a page's
@@ -165,10 +239,12 @@ model, the target, or the instructions starts a new one.
   pages in the order they came, so an interactive run goes ahead at its next
   model call. Recognition takes up to eight pages waiting for the same model at
   once.
-- **Failure.** The first failure ends its run, naming the page, the stage, and
-  the reason, a panic included. What it finished stays. Stopping is the same
-  without the error, for every run, and cuts short a diffusion model's redraw
-  under way.
+- **Failure.** A page the translation model blocks, can't fit, or answers with
+  nothing it can take, fails alone: it's named with the reason, and the run goes
+  on. Any other
+  failure would come again with the next page, so it ends its run, a panic
+  included. What it finished stays. Stopping is the same without the error, for
+  every run, and cuts short a diffusion model's redraw under way.
 
 ## 6. Settings
 
@@ -179,7 +255,7 @@ is a language CLDR doesn't name in English.
 |---|---|
 | `detector.model` | `koharu-layout-highres` |
 | `detector.text`, `onomatopoeia`, `bubble`, `panel` | the model's own thresholds |
-| `recognizer.model` | `manga-ocr-ar`, or `baberu-ocr` or `hayai-ocr` |
+| `recognizer.model` | `hayai-ocr`, or `manga-ocr-ar` or `baberu-ocr` |
 | `inpainter.model` | `lama`, or `flux3-klein` or `qwen-image` |
 | `inpainter.fill` | `flux3-klein`, or another inpainter, the one Generative Fill's bar picks and keeps, as Photoshop's Generative Fill keeps its own model [Photoshop Generative Fill] |
 | `inpainter.prompt` | asks the model to remove all text and keep everything else, for a run that brings none |
@@ -189,7 +265,7 @@ is a language CLDR doesn't name in English.
 | `translator.vision` | `false` |
 | `translator.reasoning` | the model's own, or `off` or an effort level, one word |
 
-Manga OCR AR is CC BY-NC-SA 4.0, so a user keeping the default is held to
+Manga OCR AR is CC BY-NC-SA 4.0, so a user who picks it is held to
 non-commercial use. Telea's port keeps OpenCV's BSD-style license, so this
 crate's license is `MIT OR Apache-2.0 AND BSD-3-Clause`.
 
@@ -197,16 +273,23 @@ crate's license is `MIT OR Apache-2.0 AND BSD-3-Clause`.
 
 Read in November 2026.
 
-- Adobe: [Photoshop Content-Aware Fill], [Photoshop Generative Fill]
-- [ComfyUI routes], [Ollama keep_alive], [OpenCV inpaint], [CLDR], [Index-Translate], [JLREQ]
-- Lettering: [Manga balloon basics]
+- Adobe: [Photoshop Content-Aware Fill], [Photoshop Generative Fill],
+  [Photoshop combine variations]
+- Editing models: [FLUX.3 Klein], [Qwen-Image 2.1]
+- [ComfyUI routes], [Ollama keep_alive], [OpenCV inpaint], [CLDR], [Index-Translate], [JLREQ], [Whisper]
+- Lettering: [Manga balloon basics], [Comicraft glossary]
 
 [Photoshop Content-Aware Fill]: https://helpx.adobe.com/photoshop/desktop/repair-retouch/remove-objects-fill-space/adjust-content-aware-fill-settings.html
 [Photoshop Generative Fill]: https://helpx.adobe.com/photoshop/desktop/create-open-import-images/create-images/edit-images-with-generative-fill.html
+[Photoshop combine variations]: https://www.adobe.com/learn/photoshop/web/combine-variations-generative-fill
+[FLUX.3 Klein]: https://docs.comfy.org/tutorials/flux/flux-3-klein
+[Qwen-Image 2.1]: https://github.com/QwenLM/Qwen-Image-2.1
 [ComfyUI routes]: https://docs.comfy.org/development/comfyui-server/comms_routes
 [Ollama keep_alive]: https://docs.ollama.com/faq
 [OpenCV inpaint]: https://github.com/opencv/opencv/blob/fe38fc608f6acb8b68953438a62305d8318f4fcd/modules/photo/src/inpaint.cpp
 [CLDR]: https://cldr.unicode.org/
 [Index-Translate]: https://huggingface.co/IndexTeam/Index-Translate-9B
 [Manga balloon basics]: https://www.linkedin.com/pulse/manga-lettering-balloon-basics-phil-christie
+[Comicraft glossary]: https://balloontales.com/?p=418
 [JLREQ]: https://www.w3.org/TR/jlreq/
+[Whisper]: https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/whisper/transcribe.py#L184-L224

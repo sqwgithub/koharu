@@ -5,14 +5,13 @@ mod layers;
 mod pages;
 mod pixels;
 mod reviews;
-mod schema;
 mod text;
 
 use std::collections::HashMap;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema, schema_for};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use specta::Type;
 
 use crate::glossary::APPLICATION_MARKERS;
@@ -47,8 +46,8 @@ pub struct Edit {
     pub ops: Vec<Op>,
 }
 
-/// One op of an edit. Variants skipped by schemars carry bytes or the rich
-/// editor's spans, which tools never send.
+/// One op of an edit. Variants skipped by schemars carry bytes, which tools
+/// never send.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
@@ -111,6 +110,7 @@ pub enum Op {
         #[serde(default)]
         parent: Option<Ref>,
         index: usize,
+        #[schemars(schema_with = "new_layer")]
         layer: Box<NewLayer>,
     },
     /// Copy a layer with everything inside it, its pixels, text, and
@@ -137,10 +137,15 @@ pub enum Op {
     },
     /// Change a layer's values with a JSON Merge Patch (RFC 7396): `null`
     /// clears an optional value, and `{"translation": null}` removes a
-    /// block's translation.
+    /// block's translation. A patch into a missing one merges into the one
+    /// `set_text` adds.
     UpdateLayer {
         layer: Ref,
-        #[schemars(schema_with = "schema::layer_patch")]
+        /// The values to change, as `add_layer` takes them, such as
+        /// `{"translation": {"style": {"chars": {"stroke_width": 8}}}}` for the
+        /// border of a block's lettering; not `kind`, `attributes`, or what
+        /// `set_text` writes.
+        #[schemars(with = "Map<String, Value>")]
         patch: Value,
     },
     /// Transform a layer by an affine in page space, by its kind, as
@@ -152,14 +157,16 @@ pub enum Op {
         layer: Ref,
         transform: Transform,
     },
-    /// Replace a text layer's text, or a block's translation, adding one if
-    /// the block has none. Styling on unchanged characters is kept.
+    /// Replace a text layer's text, or a block's translation. A block without
+    /// one gets one with its source's frame, transform, direction, and style.
+    /// Styling and ruby on unchanged characters are kept.
     SetText {
         layer: Ref,
         text: String,
     },
-    /// Replace a text's spans, from the rich editor.
-    #[schemars(skip)]
+    /// Replace a text as `set_text` does, with spans, to style some of its
+    /// characters or set ruby over them. The spans are the whole text in order,
+    /// and a value a span's `attributes` leave out comes from the text's style.
     SetRichText {
         layer: Ref,
         spans: Vec<Span>,
@@ -176,7 +183,8 @@ pub enum Op {
     /// Replace pixels of a layer's picture, in its own pixel coordinates:
     /// RGBA8 for a raster or a block's `cleanup`, grey8 for a mask or a
     /// block's `mask`, each named by its own id. A block's parts take the
-    /// labels `$label.mask` and `$label.cleanup` from the block's.
+    /// labels `$label.mask` and `$label.cleanup` from the label, or the id, it's
+    /// added under.
     #[schemars(skip)]
     WritePixels {
         layer: Ref,
@@ -256,6 +264,15 @@ pub enum Op {
         previous: ExternalImage,
         source: ExternalImage,
     },
+}
+
+/// A new layer's schema as agents get it, described by its own, which names each
+/// type once. Some providers refuse a schema that refers to definitions, and
+/// with every type inlined wherever it's held, a layer's takes more than a small
+/// model's context.
+fn new_layer(_: &mut SchemaGenerator) -> Schema {
+    let schema = schema_for!(NewLayer).to_value();
+    json_schema!({"type": "object", "description": schema.to_string()})
 }
 
 pub(crate) struct Run<'a, 'c> {

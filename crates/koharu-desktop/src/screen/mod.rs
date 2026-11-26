@@ -27,7 +27,10 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
-use koharu_canvas::{Brush, Camera, Canvas, Colors, Effect, Rect, Snapshot, Story, Tool, Typed};
+use koharu_canvas::{
+    Brush, Camera, Canvas, Colors, Effect, Facing, Rect, RubyEdit, Snapshot, Story, Tool, Typed,
+    Vec2,
+};
 use koharu_renderer::Gpu;
 use koharu_scene::{Bounds, CharStyle, LayerId, PageId};
 use tauri::{
@@ -122,11 +125,13 @@ impl Screen {
         self.change(move |main| main.set_canvas(canvas));
     }
 
-    /// What the canvas shows, after a change.
-    pub fn show(&self, snapshot: Snapshot) {
+    /// What the canvas shows, after a change, with the page facing it in a
+    /// two-page spread.
+    pub fn show(&self, snapshot: Snapshot, facing: Option<Facing>) {
         self.change(move |main| {
             if let Some(canvas) = &mut main.canvas {
                 canvas.show(snapshot);
+                canvas.face(facing);
             }
         });
     }
@@ -186,6 +191,17 @@ impl Screen {
         });
     }
 
+    /// What the type bar's ruby field does while typing.
+    pub fn annotate_typing(&self, edit: RubyEdit) {
+        self.change(move |main| {
+            if let Some(canvas) = &mut main.canvas
+                && let Err(error) = canvas.annotate_typing(&edit)
+            {
+                tracing::error!("the canvas failed to set ruby on its typing: {error:#}");
+            }
+        });
+    }
+
     /// Types `text` into what's being typed, as a paste does.
     pub fn insert(&self, text: String) {
         self.change(move |main| {
@@ -224,6 +240,15 @@ impl Screen {
         });
     }
 
+    pub fn set_original(&self, original: bool) {
+        self.change(move |main| {
+            main.settings.original = original;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_original(original);
+            }
+        });
+    }
+
     /// Fits the page in the canvas.
     pub fn fit(&self) {
         self.change(|main| {
@@ -248,6 +273,15 @@ impl Screen {
             main.canvas
                 .as_mut()
                 .map_or_else(Vec::new, |canvas| canvas.select(layers))
+        });
+    }
+
+    /// An arrow key's move of the selection.
+    pub fn nudge(&self, app: Arc<App>, by: Vec2) {
+        self.answer(app, move |main| {
+            main.canvas
+                .as_mut()
+                .map_or_else(Vec::new, |canvas| canvas.nudge(by))
         });
     }
 
@@ -382,6 +416,7 @@ struct Settings {
     brush: Brush,
     colors: Colors,
     story: Story,
+    original: bool,
 }
 
 impl Main {
@@ -419,6 +454,7 @@ impl Main {
             canvas.set_brush(settings.brush);
             canvas.set_colors(settings.colors);
             canvas.set_story(settings.story);
+            canvas.set_original(settings.original);
             canvas
         });
         if self.canvas.is_none() {
@@ -823,6 +859,8 @@ pub fn open(
         .build()
         .context("failed to create the main window")?;
     add_webview(&window, config.url.clone(), shared)?;
+    #[cfg(target_os = "macos")]
+    keys::take_edit_chords();
     window.show()?;
     window.set_focus()?;
     Ok(())
@@ -850,6 +888,9 @@ fn add_webview(window: &tauri::Window<CefRuntime>, url: WebviewUrl, shared: bool
         .size(size)
         // The canvas shows through where the page paints nothing.
         .transparent(true)
+        // The app's window opens no DevTools window, debug builds' Ctrl+Shift+I included;
+        // their DevTools protocol on port 4000 is the runtime's, and stays.
+        .devtools(false)
         .on_page_load(|_, payload| {
             if payload.event() == PageLoadEvent::Started {
                 focus_page();

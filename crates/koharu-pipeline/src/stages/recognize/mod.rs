@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub use self::model::Recognizer;
-use super::{Member, Task, action, key};
+use super::{Member, Task, action, key, writable};
 use crate::{PipelineConfig, Stage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -55,9 +55,13 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
         let texts = results.by_ref().take(count).collect::<Vec<_>>();
         let name = name.clone();
         member
-            .apply(Stage::Recognize, move |project| {
+            .apply(Stage::Recognize, move |session| {
+                let project = session.project();
                 let mut ops = Vec::new();
                 for (block, text) in texts {
+                    if writable(&project, block).is_none() {
+                        continue;
+                    }
                     let Ok(layer) = project.layer(block) else {
                         continue;
                     };

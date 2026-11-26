@@ -1,15 +1,18 @@
 'use client'
 
+import { useMutation } from '@tanstack/react-query'
 import { Channel } from '@tauri-apps/api/core'
 import { ArrowUp, Bot, Check, ChevronDown, ChevronRight, Square, SquarePen, X } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Choice } from '@/components/controls/Choice'
 import { Markdown } from '@/components/controls/Markdown'
 import { ModelPicker } from '@/components/controls/ModelPicker'
-import { call, savePreferences } from '@/lib/backend'
+import { useConversation, type Part, type Turn } from '@/lib/agent'
+import { modelName, REASONING } from '@/lib/models'
+import { send, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { modelName, REASONING } from '@/lib/translation'
 import { commands, type AgentConfig, type AgentEvent, type Event } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
@@ -19,61 +22,39 @@ import {
 } from '@koharu/ui/components/collapsible'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@koharu/ui/components/select'
 import { Spinner } from '@koharu/ui/components/spinner'
 import { Textarea } from '@koharu/ui/components/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
-
-/** What a turn of the agent's showed, in the order it came. */
-type Part =
-  | { type: 'text'; text: string }
-  /** Its reasoning, with when it began and, once text or a tool follows, ended. */
-  | { type: 'thinking'; text: string; started: number; ended: number | null }
-  | {
-      type: 'tool'
-      tool: string
-      arguments: unknown
-      state: 'running' | 'done' | 'failed'
-      error: string | null
-    }
-
-type Turn =
-  | { id: string; role: 'user'; text: string }
-  | {
-      id: string
-      role: 'assistant'
-      parts: Part[]
-      state: 'running' | 'done' | 'failed' | 'cancelled'
-      error?: string
-    }
 
 /** The in-app agent's conversation about the open project, as Claude Desktop and Codex lay a chat
  * out: the user's messages in bubbles, the agent's replies as plain text with its thinking and
  * tool calls folded beside them, and a composer holding the model, its reasoning, and New chat. */
 export function AgentPanel() {
   const { t } = useTranslation()
-  const [turns, setTurns] = useState<Turn[]>([])
-  const [prompt, setPrompt] = useState('')
-  const [running, setRunning] = useState<number | null>(null)
+  const { turns, prompt, running } = useConversation()
+  const shown = useKoharuStore((state) => state.panel === 'agent')
   const [choosing, setChoosing] = useState(false)
   const busy = turns.some((turn) => turn.role === 'assistant' && turn.state === 'running')
-  const models = useKoharuStore((state) => state.models).filter((model) => model.tools)
-  const preferences = useKoharuStore((state) => state.preferences)
+  const models = (useModels().data ?? []).filter((model) => model.tools)
+  const preferences = usePreferences().data
+  const save = useSavePreferences()
   const list = useRef<HTMLDivElement>(null)
   // Whether the transcript follows what arrives: until the user scrolls up from its end.
   const following = useRef(true)
+  const reset = useMutation({
+    mutationFn: () => commands.resetAgent(),
+    onSettled: () => {
+      useConversation.setState({ turns: [] })
+      following.current = true
+    },
+  })
 
+  // Hidden behind another tab it has nowhere to scroll, so it catches up once shown.
   useEffect(() => {
     const viewport = list.current
     if (viewport && following.current) viewport.scrollTop = viewport.scrollHeight
-  }, [turns])
+  }, [turns, shown])
 
   if (!preferences) {
     return (
@@ -87,8 +68,6 @@ export function AgentPanel() {
   const model = config.model ?? null
   const picker =
     'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
-  // A reasoning level's row, sized and checked as the model menu's rows are.
-  const choice = 'min-h-7 pr-7 pl-2 *:[span]:last:right-2'
 
   return (
     <div className='flex min-h-0 flex-1 flex-col'>
@@ -140,11 +119,11 @@ export function AgentPanel() {
             aria-label={t('agent.message')}
             placeholder={t('agent.placeholder')}
             className='max-h-40 min-h-10 resize-none border-0 bg-transparent px-1 py-0.5 text-xs leading-5 shadow-none focus-visible:ring-0 dark:bg-transparent'
-            onChange={(event) => setPrompt(event.target.value)}
+            onChange={(event) => useConversation.setState({ prompt: event.target.value })}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
-                void send()
+                void submit()
               }
             }}
           />
@@ -167,52 +146,32 @@ export function AgentPanel() {
                 side='top'
                 align='start'
                 sideOffset={6}
-                className='w-64 min-w-0 gap-0 overflow-hidden rounded-xl border border-border/50 p-1 shadow-sm ring-0'
+                className='w-64 gap-0 overflow-hidden p-1'
               >
                 <ModelPicker
                   value={model}
                   models={models}
                   onSelect={(next) => {
                     setChoosing(false)
-                    void saveConfig({ ...config, model: next })
+                    saveConfig({ ...config, model: next })
                   }}
                 />
               </PopoverContent>
             </Popover>
-            <Select
+            <Choice
+              size='sm'
+              side='top'
               value={config.reasoning ?? 'default'}
-              items={Object.fromEntries([
+              choices={Object.fromEntries([
                 ['default', t('inference.providerDefault')],
                 ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
               ])}
-              onValueChange={(reasoning) =>
-                reasoning &&
-                void saveConfig({
-                  ...config,
-                  reasoning: reasoning === 'default' ? null : reasoning,
-                })
+              label={t('agent.reasoning')}
+              className={picker}
+              onChange={(reasoning) =>
+                saveConfig({ ...config, reasoning: reasoning === 'default' ? null : reasoning })
               }
-            >
-              <SelectTrigger size='sm' className={picker} aria-label={t('agent.reasoning')}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent
-                side='top'
-                align='start'
-                sideOffset={6}
-                alignItemWithTrigger={false}
-                className='w-auto min-w-36 rounded-xl border border-border/50 p-1 shadow-sm ring-0'
-              >
-                <SelectItem value='default' className={choice}>
-                  {t('inference.providerDefault')}
-                </SelectItem>
-                {REASONING.map((level) => (
-                  <SelectItem key={level} value={level} className={choice}>
-                    {t(`reasoning.${level}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            />
             <div className='ml-auto flex shrink-0 items-center gap-1'>
               <Tooltip>
                 <TooltipTrigger
@@ -222,9 +181,9 @@ export function AgentPanel() {
                       variant='ghost'
                       size='icon-sm'
                       aria-label={t('agent.newChat')}
-                      disabled={busy || turns.length === 0}
+                      disabled={busy || turns.length === 0 || reset.isPending}
                       className='size-7 rounded-full text-muted-foreground hover:text-foreground'
-                      onClick={() => void newChat()}
+                      onClick={() => reset.mutate()}
                     />
                   }
                 >
@@ -249,7 +208,7 @@ export function AgentPanel() {
                   aria-label={t('agent.send')}
                   disabled={!prompt.trim() || !model}
                   className='size-7 rounded-full'
-                  onClick={() => void send()}
+                  onClick={() => void submit()}
                 >
                   <ArrowUp className='size-4' />
                 </Button>
@@ -261,40 +220,36 @@ export function AgentPanel() {
     </div>
   )
 
-  async function saveConfig(agent: AgentConfig) {
-    if (preferences) await savePreferences({ ...preferences, agent })
-  }
-
-  async function newChat() {
-    await call(commands.resetAgent).catch(() => undefined)
-    setTurns([])
-    following.current = true
+  function saveConfig(agent: AgentConfig) {
+    if (preferences) save.mutate({ ...preferences, agent })
   }
 
   function cancel() {
-    if (running !== null) void call(commands.stopAgent, running).catch(() => undefined)
-    // A cancelled run tells nothing more.
-    setRunning(null)
-    setTurns((current) =>
-      current.map((turn) =>
+    if (running !== null) send(commands.stopAgent, running)
+    useConversation.setState(({ turns }) => ({
+      // A cancelled run tells nothing more.
+      running: null,
+      turns: turns.map((turn) =>
         turn.role === 'assistant' && turn.state === 'running'
           ? { ...turn, parts: settle(turn.parts), state: 'cancelled' }
           : turn,
       ),
-    )
+    }))
   }
 
-  async function send() {
+  async function submit() {
     const message = prompt.trim()
     if (!message || busy || !model) return
     const assistant = crypto.randomUUID()
-    setPrompt('')
     following.current = true
-    setTurns((current) => [
-      ...current,
-      { id: crypto.randomUUID(), role: 'user', text: message },
-      { id: assistant, role: 'assistant', parts: [], state: 'running' },
-    ])
+    useConversation.setState(({ turns }) => ({
+      prompt: '',
+      turns: [
+        ...turns,
+        { id: crypto.randomUUID(), role: 'user', text: message },
+        { id: assistant, role: 'assistant', parts: [], state: 'running' },
+      ],
+    }))
     // A run can end before its id arrives.
     let settled = false
 
@@ -305,7 +260,7 @@ export function AgentPanel() {
         return
       }
       settled = true
-      setRunning(null)
+      useConversation.setState({ running: null })
       updateAssistant((turn) =>
         update.type === 'completed'
           ? {
@@ -320,8 +275,8 @@ export function AgentPanel() {
       )
     }
     try {
-      const run = await call(commands.runAgent, message, channel)
-      if (!settled) setRunning(run)
+      const run = await commands.runAgent(message, channel)
+      if (!settled) useConversation.setState({ running: run })
     } catch (error) {
       updateAssistant((turn) => ({
         ...turn,
@@ -329,19 +284,19 @@ export function AgentPanel() {
         state: 'failed',
         error: error instanceof Error ? error.message : t('agent.failed'),
       }))
-      setRunning(null)
+      useConversation.setState({ running: null })
     }
 
     function updateAssistant(
       update: (turn: Extract<Turn, { role: 'assistant' }>) => Extract<Turn, { role: 'assistant' }>,
     ) {
-      setTurns((current) =>
-        current.map((turn) =>
+      useConversation.setState(({ turns }) => ({
+        turns: turns.map((turn) =>
           turn.id === assistant && turn.role === 'assistant' && turn.state === 'running'
             ? update(turn)
             : turn,
         ),
-      )
+      }))
     }
   }
 }

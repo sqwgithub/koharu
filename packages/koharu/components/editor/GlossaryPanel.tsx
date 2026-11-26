@@ -7,8 +7,7 @@ import { useTranslation } from 'react-i18next'
 
 import { GlossaryManager } from '@/components/editor/GlossaryManager'
 import { showEvidence } from '@/components/editor/ReviewPanel'
-import { call, dispatch } from '@/lib/backend'
-import { glossaryKey, refresh } from '@/lib/queries'
+import { execute, glossaryKey, refresh, send, usePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import {
   commands,
@@ -43,13 +42,11 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
   const { t } = useTranslation()
   const { data } = useQuery({
     queryKey: [...glossaryKey, project],
-    queryFn: () => call(commands.getGlossary),
+    queryFn: commands.getGlossary,
     enabled: active,
   })
-  const model = useKoharuStore((state) => {
-    const pipeline = state.preferences?.pipeline
-    return pipeline?.glossary_analysis?.model || pipeline?.translator?.model
-  })
+  const pipeline = usePreferences().data?.pipeline
+  const model = pipeline?.glossary_analysis?.model || pipeline?.translator?.model
   const pipelineBusy = useKoharuStore((state) =>
     Object.values(state.jobs).some((job) => job.state === 'running'),
   )
@@ -71,7 +68,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
     !busy &&
     !pipelineBusy &&
     (list.length > 0 || !!candidates?.length || data.suggestions.length > 0)
-  const globalCount = useKoharuStore((state) => state.preferences?.pipeline.glossary?.length ?? 0)
+  const globalCount = pipeline?.glossary?.length ?? 0
   const blockedCount = list.filter(
     (item) => item.kind === 'preserve' || item.kind === 'preserve_block',
   ).length
@@ -84,7 +81,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
     if (!safe) return
     setBusy(true)
     try {
-      await call(commands.saveGlossary, project, list, next)
+      await execute(commands.saveGlossary, project, list, next)
       await refresh(glossaryKey)
     } finally {
       setBusy(false)
@@ -94,7 +91,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
   const extract = async () => {
     setBusy(true)
     try {
-      const runs = await call(commands.extractSource, project)
+      const runs = await execute(commands.extractSource, project)
       setAction(runs.length ? t('glossary.extractionStarted') : t('glossary.extractionCurrent'))
     } finally {
       setBusy(false)
@@ -105,7 +102,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
     if (!canClear) return
     setBusy(true)
     try {
-      await call(commands.edit, {
+      await execute(commands.edit, {
         label: 'edit_glossary',
         ops: [{ op: 'clear_glossary', project }],
       })
@@ -121,7 +118,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
     setBusy(true)
     setAction('')
     try {
-      await call(commands.analyzeGlossary, project)
+      await execute(commands.analyzeGlossary, project)
     } finally {
       setBusy(false)
     }
@@ -143,7 +140,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
             size='sm'
             variant='outline'
             disabled={!data?.lines}
-            onClick={() => dispatch(commands.exportSource)}
+            onClick={() => send(commands.exportSource)}
           >
             {t('glossary.exportSource')}
           </Button>
@@ -254,7 +251,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
                 if (!safe) return
                 setBusy(true)
                 try {
-                  await call(commands.editManualCandidate, project, source, translation, remove)
+                  await execute(commands.editManualCandidate, project, source, translation, remove)
                   await refresh(glossaryKey)
                 } finally {
                   setBusy(false)
@@ -263,7 +260,7 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
               onApplyCandidate={async (entry, locations) => {
                 setBusy(true)
                 try {
-                  const result = await call(commands.applyCandidate, project, entry, locations)
+                  const result = await execute(commands.applyCandidate, project, entry, locations)
                   await refresh(glossaryKey)
                   return result
                 } finally {
@@ -279,13 +276,15 @@ export function GlossaryPanel({ project, active }: { project: ProjectId; active:
           </DialogContent>
         </Dialog>
         <dl className='grid grid-cols-3 gap-2 rounded-lg border px-3 py-2.5'>
-          {[
-            ['glossary.title', list.length - blockedCount],
-            ['glossary.blockedTable', blockedCount],
-            ['glossary.candidates', candidates?.length ?? 0],
-          ].map(([label, count]) => (
+          {(
+            [
+              ['glossary.title', list.length - blockedCount],
+              ['glossary.blockedTable', blockedCount],
+              ['glossary.candidates', candidates?.length ?? 0],
+            ] as const
+          ).map(([label, count]) => (
             <div key={label} className='min-w-0'>
-              <dt className='text-xs text-muted-foreground'>{t(String(label))}</dt>
+              <dt className='text-xs text-muted-foreground'>{t(label)}</dt>
               <dd className='mt-0.5 font-medium tabular-nums'>{count}</dd>
             </div>
           ))}

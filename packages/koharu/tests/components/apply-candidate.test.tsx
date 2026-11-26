@@ -118,7 +118,7 @@ it.each([false, true])(
     } else {
       expect(save).toBeDisabled()
       await user.click(screen.getByRole('button', { name: /れあ？/ }))
-      expect(commands.show).toHaveBeenCalledWith('page')
+      expect(commands.show).toHaveBeenCalledWith('page', null)
       expect(commands.select).toHaveBeenCalledWith(['block'])
       const edited = '是玲爱\n吗？'
       fireEvent.change(field, { target: { value: edited } })

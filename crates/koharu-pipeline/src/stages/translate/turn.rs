@@ -1,14 +1,18 @@
 //! A page's turn of the conversation.
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures::future::join_all;
-use koharu_llm::rig::{
-    completion::{
-        AssistantContent, Message, Usage,
-        message::{DocumentSourceKind, Image, ImageMediaType, UserContent},
+use koharu_llm::{
+    Context, KOHARU, PromptError,
+    rig::{
+        completion::{
+            AssistantContent, Message, Usage,
+            message::{DocumentSourceKind, Image, ImageMediaType, UserContent},
+        },
+        driver::DynModel,
+        operation::Completion,
+        structured_output::json_in_text,
     },
-    driver::DynModel,
-    operation::Completion,
 };
 use koharu_scene::{GlossaryEntry, GlossaryKind, LayerId};
 use serde_json::{Map, Value, json};
@@ -25,6 +29,7 @@ struct Batch<'a> {
     keys: Vec<String>,
     rules: Rules<'a>,
 }
+use crate::stages::Failed;
 
 pub(super) struct Turn<'a> {
     system: String,
@@ -149,14 +154,12 @@ impl<'a> Turn<'a> {
             (translations, messages, usage)
         } else {
             let batch = &batches[0];
-            conversation.context.fit(model).await?;
-            let history = conversation
-                .context
-                .messages()
-                .iter()
-                .map(|message| Message::clone(message))
-                .collect();
-            let Some(mut asked) = self.ask(batch, model, history).await? else {
+            let next = Message::user(batch.input.clone());
+            tokio::select! {
+                () = conversation.context.fit(model, &next) => {},
+                () = self.cancel.cancelled() => return Ok(None),
+            }
+            let Some(mut asked) = self.ask(batch, model, &mut conversation.context).await? else {
                 return Ok(None);
             };
             // A small model can echo the previous page without reading the new input.
@@ -164,7 +167,7 @@ impl<'a> Turn<'a> {
                 tracing::info!(
                     "the answer echoed the page before's; asking again without the history"
                 );
-                let Some(again) = self.ask(batch, model, Vec::new()).await? else {
+                let Some(again) = self.ask(batch, model, &mut Context::default()).await? else {
                     return Ok(None);
                 };
                 asked = again;
@@ -194,7 +197,7 @@ impl<'a> Turn<'a> {
         for wave in batches.chunks(workers) {
             let mut requests = Vec::with_capacity(wave.len());
             for batch in wave {
-                requests.push(self.ask(batch, model, Vec::new()));
+                requests.push(async move { self.ask(batch, model, &mut Context::default()).await });
             }
             for result in join_all(requests).await {
                 let Some((lines, _, used)) = result? else {
@@ -213,7 +216,7 @@ impl<'a> Turn<'a> {
         &self,
         batch: &Batch<'_>,
         model: &DynModel<Completion>,
-        mut history: Vec<Message>,
+        context: &mut Context,
     ) -> Result<Option<(Vec<TextAnswer>, Vec<Message>, Usage)>> {
         if batch.keys.is_empty() {
             return Ok(Some((
@@ -223,11 +226,9 @@ impl<'a> Turn<'a> {
             )));
         }
         let mut content = Vec::new();
-        if let Some(image) = self.image {
-            ensure!(
-                model.spec().is_some_and(|spec| spec.input.image),
-                "the translation model reads no images; turn vision off"
-            );
+        if let Some(image) = self.image
+            && model.spec().is_some_and(|spec| spec.input.image)
+        {
             content.push(UserContent::Image(Image {
                 data: DocumentSourceKind::Base64(image.to_owned()),
                 media_type: Some(ImageMediaType::JPEG),
@@ -243,25 +244,54 @@ impl<'a> Turn<'a> {
             batch.system, REVIEW_INSTRUCTION
         );
         let mut retry = false;
+        let mut alone = false;
+        let mut warmer = None;
+        let mut remedies_left: Option<std::slice::Iter<'_, Remedy>> = None;
         loop {
             let mut builder = koharu_llm::answers(model, schema.clone(), self.translator.reasoning);
             if let Some(limit) = self.translator.output_limit(model.spec()) {
                 builder = builder.max_tokens(u64::from(limit));
             }
-            let request = builder
-                .preamble(&system)
-                .build()
-                .prompt(prompt.clone())
-                .history(std::mem::take(&mut history));
+            let agent = builder.preamble(&system).build();
+            let mut request = agent.prompt(prompt.clone());
+            if !alone {
+                request = request.history(
+                    context
+                        .messages()
+                        .iter()
+                        .map(|message| Message::clone(message)),
+                );
+            }
+            if let Some(temperature) = warmer {
+                request = request.temperature(temperature);
+            }
             let response = tokio::select! {
-                response = koharu_llm::complete(model, request) => response?,
+                response = koharu_llm::complete(model, request) => response,
                 () = self.cancel.cancelled() => return Ok(None),
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    let next = remedies_left
+                        .get_or_insert_with(|| remedies(&error, model, context).iter())
+                        .next();
+                    let Some(remedy) = next else {
+                        return Err(failure(error));
+                    };
+                    tracing::info!(?remedy, "asking the page again");
+                    match remedy {
+                        Remedy::Alone => alone = true,
+                        Remedy::Halved => context.halve(),
+                        Remedy::Warmer(temperature) => warmer = Some(*temperature),
+                    }
+                    continue;
+                }
             };
             match answers(&response.output(), &batch.keys) {
                 Ok(fragments) => {
                     let usage = response
                         .completion_calls
-                        .last()
+                        .first()
                         .map_or_else(Usage::default, |call| call.usage);
                     return Ok(Some((
                         batch.rules.restore(&fragments),
@@ -276,7 +306,7 @@ impl<'a> Turn<'a> {
                     ));
                     retry = true;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Failed(error).into()),
             }
         }
     }
@@ -300,12 +330,92 @@ impl<'a> Turn<'a> {
     }
 }
 
+/// Why a page got no answer it can take, which is the page's alone: a request
+/// that failed otherwise would fail for the next page too.
+enum Refusal {
+    /// The provider blocked the page, or its answer, for its content.
+    Blocked,
+    /// The page doesn't fit the model's window.
+    TooLong,
+    /// The answer was cut off.
+    CutOff,
+    /// The answer doesn't fit the page.
+    Misfit,
+}
+
+impl Refusal {
+    fn of(error: &PromptError) -> Option<Self> {
+        match error {
+            PromptError::Report(report) if report.refusal => Some(Self::Blocked),
+            PromptError::Report(report) if report.is_context_overflow() => Some(Self::TooLong),
+            // rig words an answer that was cut off as a cancelled run.
+            PromptError::Cancelled { .. } => Some(Self::CutOff),
+            PromptError::OutputSchemaMismatch { .. } => Some(Self::Misfit),
+            _ => None,
+        }
+    }
+}
+
+/// How a page that got no answer is asked again.
+#[derive(Debug)]
+enum Remedy {
+    /// Without the history.
+    Alone,
+    /// With the newer half of the history.
+    Halved,
+    /// At a temperature above the model's own.
+    Warmer(f64),
+}
+
+/// How a page `error` left without an answer is asked again, in turn.
+fn remedies(
+    error: &PromptError,
+    model: &DynModel<Completion>,
+    context: &Context,
+) -> &'static [Remedy] {
+    let spec = model.spec();
+    match Refusal::of(error) {
+        // A local model decodes greedily, and would answer the same way, such
+        // as one that kept repeating itself. OpenAI's Whisper falls back so
+        // (`decode_with_fallback`, whisper/transcribe.py at 86098128).
+        Some(Refusal::CutOff) if spec.is_some_and(|it| it.provider.vendor() == KOHARU) => {
+            &[Remedy::Warmer(0.4), Remedy::Warmer(0.8)]
+        }
+        _ if context.messages().is_empty() => &[],
+        // The history may be what's blocked.
+        Some(Refusal::Blocked) => &[Remedy::Alone],
+        Some(Refusal::TooLong) => &[Remedy::Halved],
+        // A model that doesn't say its window cuts an answer off at its end.
+        Some(Refusal::CutOff) if spec.is_none_or(|it| it.input_limit().is_none()) => {
+            &[Remedy::Halved]
+        }
+        _ => &[],
+    }
+}
+
+/// `error`, as its page's alone when the page was refused.
+fn failure(error: PromptError) -> anyhow::Error {
+    let refused = Refusal::of(&error).is_some();
+    let error = match error {
+        PromptError::Cancelled { reason, .. } => anyhow!(reason),
+        error => error.into(),
+    };
+    match refused {
+        true => Failed(error).into(),
+        false => error,
+    }
+}
+
 /// A turn's messages as the conversation keeps them: the page's texts and
-/// the answer. The image and the reasoning served this turn alone; kept, every
-/// later turn would send them again, and they'd fill the context.
-fn remembered(messages: Vec<Message>) -> Vec<Message> {
+/// the answer. The image, the reasoning, and an answer that had to be asked for
+/// again served this turn alone; kept, every later turn would send them again,
+/// and they'd fill the context.
+fn remembered(mut messages: Vec<Message>) -> Vec<Message> {
+    let answer = messages.pop();
+    messages.truncate(1);
     messages
         .into_iter()
+        .chain(answer)
         .map(|message| match message {
             Message::User { mut content } => {
                 content.retain(|part| !matches!(part, UserContent::Image(_)));
@@ -365,13 +475,11 @@ fn schema(keys: &[String]) -> Result<schemars::Schema> {
 }
 
 /// The translation for each of `keys` in `answer`, which must hold exactly
-/// those keys, each a text that isn't blank.
+/// those keys, each a text that isn't blank. A model asked in its prompt can
+/// write prose or a code fence around it.
 fn answers(answer: &str, keys: &[String]) -> Result<Vec<TextAnswer>> {
-    let Value::Object(mut answer) =
-        serde_json::from_str(answer).context("the answer isn't JSON")?
-    else {
-        bail!("the answer isn't a JSON object");
-    };
+    let mut answer: Map<String, Value> =
+        json_in_text(answer).context("the answer isn't a JSON object")?;
     let translations = keys
         .iter()
         .map(|key| match answer.remove(key) {
@@ -403,12 +511,48 @@ fn answers(answer: &str, keys: &[String]) -> Result<Vec<TextAnswer>> {
 
 #[cfg(test)]
 mod tests {
-    use koharu_llm::rig::completion::AssistantMessage;
+    use indoc::indoc;
+    use koharu_llm::rig::completion::{AssistantMessage, FinishReason};
+    use rig_core::{
+        catalog::ModelSpec,
+        providers::registry::ProviderId,
+        test_utils::{MockCompletionModel, MockTurn},
+    };
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_local_answer_cut_off_is_asked_for_again_sampled() -> Result<()> {
+        let mock = MockCompletionModel::from_turns([
+            MockTurn::text(r#"{"1": "Aaaaaa"#).with_finish_reason(FinishReason::Length),
+            MockTurn::text(r#"{"1": "Argh!"}"#),
+        ])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let texts = ["ぎゃああ".to_owned()];
+        let cancel = CancellationToken::new();
+        let translator = super::super::TranslatorConfig::default();
+        let layer = LayerId(koharu_scene::Uuid::nil());
+        let answer = Turn::new(
+            "Translate.".to_owned(),
+            &texts,
+            [layer].into_iter(),
+            &[],
+            None,
+            &translator,
+            &cancel,
+        )
+        .take(Some(&mut Conversation::new()), &mock.clone().erase())
+        .await?
+        .context("a translation")?;
+        assert_eq!(answer[0].text, "Argh!");
+        let requests = mock.requests();
+        let temperatures: Vec<_> = requests.iter().map(|asked| asked.temperature).collect();
+        assert_eq!(temperatures, [None, Some(0.4)]);
+        Ok(())
+    }
+
     #[test]
-    fn the_conversation_keeps_no_image_or_reasoning() {
+    fn the_conversation_keeps_no_image_reasoning_or_refused_answer() {
         let image = UserContent::Image(Image {
             data: DocumentSourceKind::Base64("AAAA".to_owned()),
             media_type: Some(ImageMediaType::JPEG),
@@ -421,6 +565,8 @@ mod tests {
         ]);
         let kept = remembered(vec![
             Message::from(vec![image, UserContent::text("{\"01\": \"やあ\"}")]),
+            Message::assistant("{}"),
+            Message::user("Answer again."),
             Message::Assistant(answer),
         ]);
         assert_eq!(
@@ -463,6 +609,15 @@ mod tests {
                 &keys
             )
             .is_err()
+        );
+        let fenced = indoc! {r#"
+            ```json
+            {"1": "One", "2": "Two"}
+            ```"#
+        };
+        assert_eq!(
+            answers(fenced, &keys).expect("an answer"),
+            ["One", "Two"].map(|s| TextAnswer::from(s.to_owned()))
         );
     }
 }

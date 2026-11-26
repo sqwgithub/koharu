@@ -1,4 +1,4 @@
-//! Export every page to a folder, a CBZ of PNGs, or a ZIP of JPEGs.
+//! Export all or selected pages to a folder, an archive, or a PDF.
 
 use std::{
     io::{BufWriter, Write},
@@ -18,13 +18,14 @@ use image::{
 use koharu_psd::Labels;
 use koharu_renderer::Renderer;
 use koharu_scene::{PageId, Session};
+use krilla::{Document, geom::Size, image::Image, page::PageSettings};
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use specta::Type;
 use tauri::{State, Window};
 use tauri_runtime_cef::CefRuntime;
 
-use super::Result;
+use super::{Result, import::PDF_SCALE};
 use crate::app::App;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -70,6 +71,7 @@ pub enum ExportFormat {
     Png,
     Psd,
     Cbz,
+    Pdf,
     Zip { suffix: String },
 }
 
@@ -80,6 +82,7 @@ pub enum ExportFormat {
 pub async fn export(
     app: State<'_, Arc<App>>,
     window: Window<CefRuntime>,
+    pages: Option<Vec<PageId>>,
     format: ExportFormat,
     labels: Labels,
 ) -> Result<()> {
@@ -96,6 +99,13 @@ pub async fn export(
             dialog
                 .set_file_name(format!("{name}.cbz"))
                 .add_filter("CBZ", &["cbz"])
+                .save_file()
+                .await
+        }
+        ExportFormat::Pdf => {
+            dialog
+                .set_file_name(format!("{name}.pdf"))
+                .add_filter("PDF", &["pdf"])
                 .save_file()
                 .await
         }
@@ -116,6 +126,7 @@ pub async fn export(
         write(
             &session,
             &app.renderer,
+            pages.as_deref(),
             format,
             &labels,
             &destination,
@@ -128,6 +139,7 @@ pub async fn export(
 fn write(
     session: &Mutex<Session>,
     renderer: &Renderer,
+    selected: Option<&[PageId]>,
     format: ExportFormat,
     labels: &Labels,
     destination: &Path,
@@ -147,9 +159,13 @@ fn write(
             )?;
             Some(::zip::ZipWriter::new(BufWriter::new(file)))
         }
-        ExportFormat::Png | ExportFormat::Psd => None,
+        ExportFormat::Png | ExportFormat::Psd | ExportFormat::Pdf => None,
     };
+    let mut pdf = matches!(format, ExportFormat::Pdf).then(Document::new);
     for (index, &page) in pages.iter().enumerate() {
+        if selected.is_some_and(|selected| !selected.contains(&page)) {
+            continue;
+        }
         let number = format!("{:0digits$}", index + 1);
         let frame = {
             let session = session.lock();
@@ -167,7 +183,18 @@ fn write(
             }
             renderer.render(&session, page)?
         };
-        let rgba = output.scale(frame.rasterize()?.image)?;
+        let rgba = frame.rasterize()?.image;
+        if let Some(document) = &mut pdf {
+            let (width, height) = rgba.dimensions();
+            let size = Size::from_wh(width as f32 / PDF_SCALE, height as f32 / PDF_SCALE)
+                .context("a page has no pixels")?;
+            document
+                .start_page_with(PageSettings::new(size))
+                .surface()
+                .draw_image(Image::from_rgba8(rgba.into_raw(), width, height), size);
+            continue;
+        }
+        let rgba = output.scale(rgba)?;
         if let Some(archive) = archive.as_mut() {
             let options = ::zip::write::SimpleFileOptions::default()
                 .compression_method(::zip::CompressionMethod::Stored);
@@ -186,6 +213,9 @@ fn write(
     }
     if let Some(archive) = archive {
         archive.finish()?.into_inner()?.persist(destination)?;
+    }
+    if let Some(pdf) = pdf {
+        fs_err::write(destination, pdf.finish()?)?;
     }
     Ok(())
 }
@@ -274,7 +304,7 @@ mod tests {
             outline: "Outline".into(),
         };
         let export = |format, dest: &Path, output: &OutputConfig| {
-            write(&session, &renderer, format, &labels, dest, output)
+            write(&session, &renderer, None, format, &labels, dest, output)
         };
         let zip = || ExportFormat::Zip {
             suffix: "koharu机翻".into(),
@@ -300,6 +330,21 @@ mod tests {
                 );
             }
         }
+        let selected_zip = dir.path().join("selected.zip");
+        let selected = session.lock().project().pages().nth(1).unwrap().id;
+        write(
+            &session,
+            &renderer,
+            Some(&[selected]),
+            zip(),
+            &labels,
+            &selected_zip,
+            &OutputConfig::default(),
+        )?;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(selected_zip)?)?;
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.by_index(0)?.name()?, "002.jpg");
+
         let output = OutputConfig {
             scale_percent: 50,
             jpeg_quality: 72,

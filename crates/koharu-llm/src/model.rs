@@ -2,18 +2,22 @@
 //! doesn't say.
 
 use futures::TryStreamExt as _;
-use rig_agent::{
-    agent::{AgentBuilder, AgentRunner, MultiTurnStreamItem, OutputMode},
-    run::{PromptError, PromptResponse},
+use rig_agent::agent::{
+    AgentBuilder, AgentHook, AgentRunner, HookContext, ModelTurnAction, ModelTurnFinished,
+    MultiTurnStreamItem, OutcomeAction, OutcomeEvent, OutputMode,
 };
+use rig_agent::run::{PromptError, PromptResponse};
 use rig_core::{
     catalog::ModelSpec,
-    completion::{Effort, GenerationOptions, Reasoning},
+    completion::{AssistantContent, Effort, FinishReason, GenerationOptions, Reasoning},
     driver::DynModel,
-    error::ProviderError,
+    effect::Answered,
+    error::{ErrorKind, ErrorReport, ProviderError},
     operation::Completion,
     providers::{chatgpt, deepseek, minimax, openrouter},
+    structured_output::json_in_text,
 };
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use crate::hosted::{OPENCODE_GO, openai_compatible};
@@ -73,8 +77,8 @@ pub async fn complete(
 }
 
 /// rig's agent builder on `model`, asking for answers `schema` describes in
-/// the way its vendor keeps to one. `prompt_typed` checks an answer; a caller
-/// of plain `prompt` checks it itself, as rig fails open on structured output.
+/// the way its vendor keeps to one. An answer that doesn't fit it is asked for
+/// once more, and fails the run if that one doesn't either.
 #[must_use]
 pub fn answers(
     model: &DynModel<Completion>,
@@ -88,7 +92,9 @@ pub fn answers(
         .output_mode(output_mode(
             vendor,
             spec.is_some_and(|spec| spec.structured_output),
-        ));
+        ))
+        .default_max_turns(2)
+        .add_hook(Whole);
     // The Go gateway uses a generic OpenAI wire. Send the model's native
     // fields on this route so rig does not reject the portable option.
     if let Some(fields) = reasoning
@@ -139,6 +145,42 @@ mod tests {
             deepseek_reasoning(Reasoning::Off),
             Some(json!({"thinking": {"type": "disabled"}, "reasoning_effort": "none"}))
         );
+    }
+}
+
+/// Stops a run at an answer its provider filtered, or its token limit cut off:
+/// asked for again, the cut one would have less room, as it goes with the
+/// request.
+struct Whole;
+
+impl AgentHook for Whole {
+    /// A filtered answer is refused, as a blocked request is.
+    async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        match event.outcome {
+            Ok(Answered::Completion(answer))
+                if answer.finish_reason() == Some(FinishReason::ContentFilter) =>
+            {
+                OutcomeAction::replace(Err(ErrorReport {
+                    refusal: true,
+                    ..ErrorReport::new(ErrorKind::Provider, "the provider blocked the answer")
+                }))
+            }
+            _ => OutcomeAction::proceed(),
+        }
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        let answer = AssistantContent::concat_text(event.content);
+        if event.finish_reason == Some(&FinishReason::Length)
+            && json_in_text::<IgnoredAny>(&answer).is_err()
+        {
+            return ModelTurnAction::stop("the model's answer ran on too long and was cut off");
+        }
+        ModelTurnAction::Continue
     }
 }
 
