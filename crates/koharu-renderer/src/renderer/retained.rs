@@ -2,11 +2,11 @@
 //! what changes them, so a render after an edit rebuilds only what it
 //! touched.
 
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use image::ImageReader;
-use koharu_scene::{FillRule, Hash, LayerId, Offset, Session, Shape, Text};
+use image::DynamicImage;
+use koharu_scene::{Background, FillRule, Hash, LayerId, Offset, Project, Session, Shape, Text};
 use kurbo::{BezPath, Cap, Join, Shape as _, Stroke};
 use vello_gpu::peniko::{Color, Fill};
 
@@ -14,7 +14,7 @@ use super::Renderer;
 use crate::{
     fonts,
     frame::{Content, ShapeVector},
-    pixels::{Pixels, assemble, check_size},
+    pixels::{Pixels, assemble, check_size, image_reader},
     text,
 };
 
@@ -42,17 +42,49 @@ impl quick_cache::Weighter<Hash, Option<Content>> for Weight {
     }
 }
 
+/// Imported files decoded, by hash, for the regions pages show of them and
+/// the pipeline's stages: the pages a long strip was cut into each show part
+/// of one file, which decodes once for all of them rather than once a page,
+/// and each stage of a run reads a page's scan.
+pub(super) type Files = quick_cache::sync::Cache<Hash, Arc<DynamicImage>, FileWeight>;
+
+/// What decoded files may take, in bytes: two strips as long as any seen,
+/// 800 by about 150,000 pixels.
+const FILE_BYTES: u64 = 1 << 30;
+
+#[derive(Clone)]
+pub(super) struct FileWeight;
+
+impl quick_cache::Weighter<Hash, Arc<DynamicImage>> for FileWeight {
+    fn weight(&self, _: &Hash, image: &Arc<DynamicImage>) -> u64 {
+        image.as_bytes().len() as u64
+    }
+}
+
 pub(super) fn cache() -> Cache {
-    // A shard keeps nothing heavier than its share of the bytes, so one
-    // shard holds them all and a large page's pixels stay.
+    one_shard(1024, CACHE_BYTES, Weight)
+}
+
+pub(super) fn files() -> Files {
+    one_shard(8, FILE_BYTES, FileWeight)
+}
+
+/// A cache of `bytes` in one shard. A shard keeps nothing heavier than its
+/// share of the bytes, so with one, a large page's pixels and a whole strip
+/// stay.
+fn one_shard<V: Clone, W: quick_cache::Weighter<Hash, V> + Clone>(
+    items: usize,
+    bytes: u64,
+    weighter: W,
+) -> quick_cache::sync::Cache<Hash, V, W> {
     quick_cache::sync::Cache::with_options(
         quick_cache::OptionsBuilder::new()
-            .estimated_items_capacity(1024)
-            .weight_capacity(CACHE_BYTES)
+            .estimated_items_capacity(items)
+            .weight_capacity(bytes)
             .shards(1)
             .build()
             .expect("both capacities are set"),
-        Weight,
+        weighter,
         Default::default(),
         Default::default(),
     )
@@ -79,30 +111,34 @@ pub(super) fn laid(
 }
 
 impl Renderer {
-    /// What `key` holds, `build` building it when nothing does. Two renders
-    /// may both build it: one waiting on the other's build inside rayon could
-    /// deadlock.
+    /// What `key` holds, `build` building it when nothing does, and keeping
+    /// it unless the renderer is passing. Two renders may both build it: one
+    /// waiting on the other's build inside rayon could deadlock.
     fn retain(
         &self,
         key: Hash,
         build: impl FnOnce() -> Result<Option<Content>>,
     ) -> Result<Option<Content>> {
-        if let Some(retained) = self.0.cache.get(&key) {
+        if let Some(retained) = self.cache.get(&key) {
             return Ok(retained);
         }
         let retained = build()?;
-        self.0.cache.insert(key, retained.clone());
+        if self.keep {
+            self.cache.insert(key, retained.clone());
+        }
         Ok(retained)
     }
 
-    /// Text layer `id`'s text laid out, falling back on the renderer's
-    /// families; `None` when it has no characters.
+    /// Text layer `id`'s text laid out in its kernel's face, as `project`
+    /// sets it, retained; `None` when it has no characters.
     pub(super) fn text(
         &self,
+        project: &Project,
         id: LayerId,
         layer: &Text,
         role: Option<koharu_scene::Role>,
     ) -> Result<Option<Content>> {
+        let (layer, families) = super::lettered(project, layer);
         // The transform places the layout when it's drawn, so moving a text
         // keeps its layout. Naming every field fails to build when one is
         // added, until the key says whether it counts.
@@ -113,14 +149,14 @@ impl Renderer {
             direction,
             language,
             transform: _,
-        } = layer;
-        let families = self.0.config.read().font_families.clone();
+        } = &*layer;
+
         let dialogue = role == Some(koharu_scene::Role::Text) && style.chars.size.is_some();
         let key = canonical(&(
             content, style, frame, direction, language, &families, dialogue,
         ))?;
         self.retain(key, || {
-            let layout = laid(id, layer, &families, dialogue)?;
+            let layout = laid(id, &layer, &families, dialogue)?;
             Ok(layout.map(|layout| Content::Text(Arc::new(layout))))
         })
     }
@@ -158,11 +194,7 @@ impl Renderer {
         self.retain(file, || {
             let bytes = session.file(&file)?;
             let unsupported = || format!("file {file} is not a supported image");
-            let reader = || {
-                ImageReader::new(Cursor::new(&bytes))
-                    .with_guessed_format()
-                    .with_context(unsupported)
-            };
+            let reader = || image_reader(&bytes).with_context(unsupported);
             let (width, height) = reader()?.into_dimensions().with_context(unsupported)?;
             check_size(width, height)?;
             let image = reader()?.decode().with_context(unsupported)?.into_rgba8();
@@ -171,6 +203,50 @@ impl Renderer {
                 image,
             )))))
         })
+    }
+
+    /// What `background` shows of its file, decoded. Only the region's size
+    /// is held to the renderer's limits, so a strip past them still draws as
+    /// the pages it was cut into.
+    pub(super) fn background(
+        &self,
+        session: &Session,
+        background: Background,
+    ) -> Result<Option<Content>> {
+        let Some(region) = background.region else {
+            return self.image(session, background.file);
+        };
+        let file = background.file;
+        self.retain(canonical(&(file, region))?, || {
+            check_size(region.width, region.height)?;
+            let image = self.decoded(file, || Ok(session.file(&file)?))?;
+            Ok(Some(Content::Pixels(Arc::new(Pixels::new(
+                Offset::default(),
+                background.crop(&image).into_rgba8(),
+            )))))
+        })
+    }
+
+    /// Imported file `file` decoded, its bytes read with `read` only the
+    /// first time, for the regions of it pages show.
+    pub fn decoded(
+        &self,
+        file: Hash,
+        read: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Arc<DynamicImage>> {
+        if let Some(image) = self.files.get(&file) {
+            return Ok(image);
+        }
+        let unsupported = || format!("file {file} is not a supported image");
+        let bytes = read()?;
+        let image = Arc::new(
+            image_reader(&bytes)
+                .with_context(unsupported)?
+                .decode()
+                .with_context(unsupported)?,
+        );
+        self.files.insert(file, Arc::clone(&image));
+        Ok(image)
     }
 
     /// The picture of the layer or block part `layer`, cropped to what it

@@ -3,16 +3,17 @@
 //! and a layer its children, as values, so the tree can't disagree with
 //! itself; an index of which page holds each layer is derived from them.
 
-use std::{slice, sync::Arc};
+use std::{collections::BTreeMap, slice, sync::Arc};
 
+use image::DynamicImage;
 use imbl::{OrdMap, Vector};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::{
-    Block, Content, Error, ExternalImage, GlossaryEntry, Hash, Layer, LayerId, LayerKind, Offset,
-    PageId, PixelFormat, ProjectId, Result, Size,
+    Blend, Block, Content, Error, ExternalImage, Face, GlossaryEntry, Hash, Kernel, Layer, LayerId,
+    LayerKind, Offset, Opacity, PageId, PixelFormat, ProjectId, Rect, Result, Script, Size,
 };
 
 /// A picture's stored tiles: tile position, then the hash of its compressed
@@ -34,6 +35,18 @@ pub struct Project {
     pub(crate) suggestion_reviews: Arc<crate::glossary::SuggestionReviews>,
     pub(crate) external: OrdMap<Hash, ExternalImage>,
     pub(crate) glossary_input: Option<Hash>,
+    pub(crate) meta: Meta,
+}
+
+/// What a project holds beyond its pages, kept as one value, so holding more
+/// is adding a field.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(deny_unknown_fields)]
+pub struct Meta {
+    /// The faces it sets in place of Preferences', by kernel, then script.
+    #[serde(default)]
+    #[specta(type = BTreeMap<Kernel, BTreeMap<String, Face>>)]
+    pub styles: OrdMap<Kernel, OrdMap<Script, Face>>,
 }
 
 /// A page: its size, the scan under it, and its layers with everything
@@ -48,6 +61,11 @@ pub struct Page {
     pub excluded: bool,
     #[serde(default)]
     pub detected: Option<bool>,
+    /// The name of the file the page was made from, without its extension,
+    /// or for a PDF's page that name and the page's number, which a folder
+    /// export can name the page's file after. None when no file named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Drawn first to last.
     pub layers: Vec<Layer>,
 }
@@ -59,6 +77,31 @@ pub struct Page {
 pub struct Background {
     pub file: Hash,
     pub visible: bool,
+    /// The part of the file the page shows, of the page's size, when it shows
+    /// only part: one of the pages a long strip was cut into, which keep the
+    /// strip as one file.
+    // Only import cuts a strip, so agents, whose tools' schemas go with every
+    // request, aren't told of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub region: Option<Rect>,
+}
+
+impl Background {
+    /// What the page shows of its file, decoded as `image`: all of it, or its
+    /// region, which the edits keep inside the file.
+    #[must_use]
+    pub fn crop(&self, image: &DynamicImage) -> DynamicImage {
+        match self.region {
+            None => image.clone(),
+            Some(region) => image.crop_imm(
+                region.x.unsigned_abs(),
+                region.y.unsigned_abs(),
+                region.width,
+                region.height,
+            ),
+        }
+    }
 }
 
 /// A picture a layer owns: a raster's or a mask's, or a block's mask's or
@@ -174,6 +217,21 @@ impl Page {
         }
         set(&mut self.layers, visible);
     }
+    /// The raster under every other layer, where a repair to the scan itself
+    /// goes; `None` when what's painted on the bottom layer wouldn't show as
+    /// painted: it's no raster, or is hidden, locked, faded, blended, or
+    /// masked.
+    #[must_use]
+    pub fn bottom_raster(&self) -> Option<LayerId> {
+        let layer = self.layers.first()?;
+        let plain = matches!(layer.content, Content::Raster(_))
+            && layer.visible
+            && !layer.locked
+            && layer.opacity == Opacity::OPAQUE
+            && layer.blend == Blend::Normal
+            && layer.children.is_empty();
+        plain.then_some(layer.id)
+    }
 
     /// The path to `id`, if this page's tree holds it.
     pub(crate) fn position(&self, id: LayerId) -> Option<Vec<usize>> {
@@ -227,6 +285,7 @@ impl Project {
             suggestion_reviews: Arc::default(),
             external: OrdMap::new(),
             glossary_input: None,
+            meta: Meta::default(),
         }
     }
 
@@ -243,6 +302,11 @@ impl Project {
         self.tiles
             .get(&layer)
             .is_some_and(|tiles| !tiles.is_empty())
+    }
+
+    #[must_use]
+    pub fn meta(&self) -> &Meta {
+        &self.meta
     }
 
     #[must_use]

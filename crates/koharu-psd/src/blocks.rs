@@ -3,16 +3,17 @@
 //! Layouts follow Adobe's "Photoshop File Formats Specification" and, where
 //! it is silent, ag-psd (`src/additionalInfo.ts`, `src/descriptor.ts`).
 
+use craft_psd::{
+    TaggedBlock, VersionedDescriptor,
+    descriptor::{Descriptor, Id, UnicodeString, Value},
+    path::{PathData, PsdKnot, PsdSubpath, VectorMaskBlock},
+    text::envelope::{TySh, write_tysh},
+};
 use koharu_renderer::ResolvedText;
 use koharu_scene::{
     Align, Color, Direction, FillRule, Frame as TextFrame, Shape as SceneShape, Text,
 };
 use kurbo::{Affine, BezPath, PathEl, Point};
-use photocraft_psd::{
-    TaggedBlock, VersionedDescriptor,
-    descriptor::{Descriptor, Id, UnicodeString, Value},
-    path::{PathData, PsdKnot, PsdSubpath, VectorMaskBlock},
-};
 
 use crate::{
     Result,
@@ -213,9 +214,19 @@ const LF: u16 = b'\n' as u16;
 /// the EngineData, and a warp descriptor; and, when every run shares one
 /// stroke, an Outside stroke effect (`lfx2` with `FrFX`), how Photoshop
 /// strokes type outside its glyphs as the renderer does. Strokes that differ
-/// by span, and ruby, which Photoshop's type doesn't have, stay in the pixels
-/// only.
-pub(crate) fn type_layer(layer: &Text, text: &ResolvedText, index: i32) -> Vec<TaggedBlock> {
+/// by span, ruby and emphasis marks, which Photoshop's type doesn't have, and
+/// how a column's characters stand, whose `BaselineDirection` values aren't
+/// known, stay in the pixels only. A text in perspective has none: Photoshop
+/// puts a perspective on type only through a Smart Object, so its pixels
+/// carry it, strokes and all, as rasterized type's do.
+pub(crate) fn type_layer(
+    layer: &Text,
+    text: &ResolvedText,
+    index: i32,
+) -> Result<Option<Vec<TaggedBlock>>> {
+    let Some(map) = layer.transform.affine() else {
+        return Ok(None);
+    };
     let vertical = layer.direction == Direction::Vertical;
     let frame = text.frame;
     // Point type hangs from where its first line stands, by its alignment;
@@ -289,6 +300,7 @@ pub(crate) fn type_layer(layer: &Text, text: &ResolvedText, index: i32) -> Vec<T
             faux_italic: run.faux_italic,
             size: f64::from(run.size),
             fill: run.fill.components,
+            tracking: f64::from(run.tracking),
         });
     }
     let engine_data = engine_data::encode(&engine_data::Type {
@@ -333,18 +345,15 @@ pub(crate) fn type_layer(layer: &Text, text: &ResolvedText, index: i32) -> Vec<T
         .with("warpRotate", enumerated("Ornt", orientation));
     // From the type's own coordinates, where its anchor is the origin, to
     // the page.
-    let transform = Affine::from(layer.transform) * Affine::translate(anchor);
-    let mut data = 1i16.to_be_bytes().to_vec();
-    for coefficient in transform.as_coeffs() {
-        data.extend(coefficient.to_be_bytes());
-    }
-    data.extend(50i16.to_be_bytes());
-    data.extend(versioned(descriptor));
-    data.extend(1i16.to_be_bytes());
-    data.extend(versioned(warp));
-    // Warped type keeps its warp's bounds here; Photoshop writes zeros for
-    // type without a warp, as in ag-psd's test files.
-    data.extend([0; 16]);
+    let transform = map * Affine::translate(anchor);
+    let data = write_tysh(&TySh {
+        transform: transform.as_coeffs(),
+        text: descriptor,
+        warp: Some(warp),
+        // Warped type keeps its warp's bounds here; Photoshop writes zeros
+        // for type without a warp, as in ag-psd's test files.
+        bounds: [0.0; 4],
+    })?;
 
     let mut blocks = vec![block(*b"TySh", data)];
     let stroke = text.runs[0].stroke;
@@ -356,7 +365,7 @@ pub(crate) fn type_layer(layer: &Text, text: &ResolvedText, index: i32) -> Vec<T
         let scale = transform.determinant().abs().sqrt();
         blocks.push(stroke_effect(color, f64::from(width) * scale));
     }
-    blocks
+    Ok(Some(blocks))
 }
 
 fn stroke_effect(color: Color, width: f64) -> TaggedBlock {

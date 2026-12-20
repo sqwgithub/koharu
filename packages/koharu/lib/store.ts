@@ -3,8 +3,10 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
+import type { Keys } from '@/lib/shortcuts'
 import type {
   Bounds,
+  Grid,
   LayerId,
   Loading,
   PageId,
@@ -12,9 +14,11 @@ import type {
   RunId,
   Size,
   Stage,
+  Stamp,
   Tool,
   Transfer,
   Typed,
+  Wand,
 } from '@koharu/ipc/protocol'
 
 export type CanvasTool = Tool
@@ -25,17 +29,24 @@ export function maxBrushDiameter(size: Size): number {
   return Math.round(Math.max(size.width / 2048, 1.0) * 128)
 }
 
+/** The color around the page, as Photoshop's canvas color: the theme's, a gray, or a custom one. */
+export type CanvasColor = 'default' | 'black' | 'darkGray' | 'mediumGray' | 'lightGray' | 'custom'
+
 export interface CanvasBrush {
   diameter: number
   color: string
 }
 
 /** Where the page shows: a page point `p` sits at `p * zoom + (x, y)` in CSS pixels from the
- * canvas element's corner, as the native canvas publishes it. */
+ * canvas element's corner, turned `turn` degrees clockwise about `(about_x, about_y)`, as the
+ * native canvas publishes it. */
 export interface Camera {
   zoom: number
   x: number
   y: number
+  turn: number
+  about_x: number
+  about_y: number
 }
 
 /** The right pane's tabs. */
@@ -74,11 +85,15 @@ interface KoharuStore {
   initialized: boolean
   jobs: Record<string, Job>
   downloads: Record<string, Transfer>
-  camera: Camera
+  /** None while the canvas element is new, until the native canvas places the page in it. */
+  camera: Camera | null
   /** Where the canvas's selection lies on the page as it's laid out, a point text's lines
    * included. */
   selectionBounds: Bounds | null
-  /** Where the area the canvas's marquee and lasso marked lies on the page. */
+  /** The scale the canvas fits the selection's text at, 1 at its set size; none while the
+   * selection shares none. */
+  fitScale: number | null
+  /** Where the area the canvas's marquee, lasso, and magic wand marked lies on the page. */
   area: Bounds | null
   /** The text the canvas is typing into, and its selected characters' style. */
   typing: Typed | null
@@ -90,6 +105,8 @@ interface KoharuStore {
   selectedPages: PageId[]
   tool: CanvasTool
   brush: CanvasBrush
+  wand: Wand
+  stamp: Stamp
   /** The right pane's tab, which the canvas numbers the texts for while it's Story. */
   panel: Panel
   /** The text whose Story entry the pointer is over, outlined on the canvas. */
@@ -97,8 +114,22 @@ interface KoharuStore {
   processingScope: PipelineScope
   processingStages: Stage[]
   settingsOpen: boolean
+  /** The tab Settings opens on. */
+  settingsTab: string
   /** Whether the canvas shows the page's scan alone. */
   original: boolean
+  /** Whether the canvas shows its rulers, as Photoshop's View → Rulers. */
+  rulers: boolean
+  /** The grid over the page, and whether a drag snaps to it. */
+  grid: Grid
+  canvasColor: CanvasColor
+  /** The custom color, kept while another is picked, as Photoshop keeps its last one. */
+  customCanvasColor: string
+  /** The keys the user gave commands and tools, as Settings → Keyboard sets them. */
+  shortcuts: Keys
+  /** Where the bars beside a selection are pinned, in CSS pixels from the canvas element's corner;
+   * none while they follow it. */
+  barPlace: { x: number; y: number } | null
   /** Whether the History window shows over the canvas. */
   historyOpen: boolean
   /** Whether the start view shows the gallery, not the projects. */
@@ -112,14 +143,22 @@ interface KoharuStore {
   setStoryHover: (layer: LayerId | null) => void
   setProcessingScope: (scope: PipelineScope) => void
   setProcessingStages: (stages: Stage[]) => void
-  setSettingsOpen: (open: boolean) => void
+  setSettingsOpen: (open: boolean, tab?: string) => void
   setOriginal: (original: boolean) => void
+  setRulers: (rulers: boolean) => void
+  setGrid: (grid: Partial<Grid>) => void
+  setCanvasColor: (color: CanvasColor) => void
+  setCustomCanvasColor: (color: string) => void
+  setShortcuts: (shortcuts: Keys) => void
+  setBarPlace: (place: { x: number; y: number } | null) => void
   setHistoryOpen: (open: boolean) => void
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
   selectLayers: (layers: LayerId[]) => void
   setTool: (tool: CanvasTool) => void
   setBrush: (brush: CanvasBrush) => void
+  setWand: (wand: Partial<Wand>) => void
+  setStamp: (stamp: Partial<Stamp>) => void
   dismissJob: (id: string) => void
   dismissDownload: (id: number) => void
 }
@@ -130,8 +169,9 @@ export const useKoharuStore = create<KoharuStore>()(
       initialized: false,
       jobs: {},
       downloads: {},
-      camera: { zoom: 1, x: 0, y: 0 },
+      camera: null,
       selectionBounds: null,
+      fitScale: null,
       area: null,
       typing: null,
       picked: null,
@@ -140,12 +180,22 @@ export const useKoharuStore = create<KoharuStore>()(
       selectedPages: [],
       tool: 'select',
       brush: { diameter: 48, color: '#FFFFFF' },
+      // Photoshop's defaults, as the canvas's.
+      wand: { tolerance: 32, contiguous: true, antialias: true },
+      stamp: { aligned: true },
       panel: 'layers',
       storyHover: null,
       processingScope: 'project',
       processingStages: pipelineStages.filter((stage) => stage !== 'glossary'),
       settingsOpen: false,
+      settingsTab: 'appearance',
       original: false,
+      rulers: false,
+      grid: { shown: false, snap: true, every: 100, subdivisions: 4 },
+      canvasColor: 'default',
+      customCanvasColor: '#808080',
+      shortcuts: {},
+      barPlace: null,
       historyOpen: false,
       galleryOpen: false,
       reading: false,
@@ -155,14 +205,23 @@ export const useKoharuStore = create<KoharuStore>()(
       setStoryHover: (storyHover) => set({ storyHover }),
       setProcessingScope: (processingScope) => set({ processingScope }),
       setProcessingStages: (processingStages) => set({ processingStages }),
-      setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+      setSettingsOpen: (settingsOpen, settingsTab = 'appearance') =>
+        set({ settingsOpen, settingsTab }),
       setOriginal: (original) => set({ original }),
+      setRulers: (rulers) => set({ rulers }),
+      setGrid: (grid) => set((state) => ({ grid: { ...state.grid, ...grid } })),
+      setCanvasColor: (canvasColor) => set({ canvasColor }),
+      setCustomCanvasColor: (customCanvasColor) => set({ customCanvasColor }),
+      setShortcuts: (shortcuts) => set({ shortcuts }),
+      setBarPlace: (barPlace) => set({ barPlace }),
       setHistoryOpen: (historyOpen) => set({ historyOpen }),
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
       selectLayers: (selectedLayers) => set({ selectedLayers: [...new Set(selectedLayers)] }),
       setTool: (tool) => set({ tool }),
       setBrush: (brush) => set({ brush }),
+      setWand: (wand) => set((state) => ({ wand: { ...state.wand, ...wand } })),
+      setStamp: (stamp) => set((state) => ({ stamp: { ...state.stamp, ...stamp } })),
       dismissJob: (id) =>
         set((state) => {
           const jobs = { ...state.jobs }
@@ -178,11 +237,34 @@ export const useKoharuStore = create<KoharuStore>()(
     }),
     {
       name: 'koharu.workspace',
-      // The choices a user makes once and expects again next time, as Photoshop keeps its tool
-      // and brush; what's selected, running, or open starts afresh.
-      partialize: ({ tool, brush, processingScope, processingStages, galleryOpen }) => ({
+      // The choices a user makes once and expects again next time, as Photoshop keeps its tool,
+      // brush, tool options, rulers, grid, canvas color, keys, and where a bar is pinned; what's
+      // selected, running, or open starts afresh.
+      partialize: ({
         tool,
         brush,
+        wand,
+        stamp,
+        rulers,
+        grid,
+        canvasColor,
+        customCanvasColor,
+        shortcuts,
+        barPlace,
+        processingScope,
+        processingStages,
+        galleryOpen,
+      }) => ({
+        tool,
+        brush,
+        wand,
+        stamp,
+        rulers,
+        grid,
+        canvasColor,
+        customCanvasColor,
+        shortcuts,
+        barPlace,
         processingScope,
         processingStages,
         galleryOpen,

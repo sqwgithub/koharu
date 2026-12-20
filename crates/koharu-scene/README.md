@@ -33,9 +33,9 @@ fix writes.
 
 | Element | Model | Cite |
 |---|---|---|
-| project | ordered pages, imported files, and a `version` | a Clip Studio Paint EX work is one management file over its pages [CSP pages]; a Figma file keeps each image once, fetched by hash with `getImageByHash` [Figma image paint]; an OpenRaster image must carry a `version` [OpenRaster] |
+| project | ordered pages, imported files, a `version`, and `meta`: what it holds beyond its pages, as one value, so holding more is adding a field to it. Its `styles` are its own face for each kernel in each script, which it starts with from Preferences and keeps | a Clip Studio Paint EX work is one management file over its pages [CSP pages]; a Figma file keeps each image once, fetched by hash with `getImageByHash` [Figma image paint]; an OpenRaster image must carry a `version` [OpenRaster]; an MBTiles file keeps its own facts in its `metadata` table [MBTiles]; an InDesign document holds its own character styles [InDesign character styles], taking the styles made with none open when it's new [InDesign styles], and a Google Docs document keeps its own until Use my default styles [Google Docs styles] |
 | page | a stored id, a `size`, a `background`, its layers, and their pixels | each Clip Studio Paint page has its own canvas size [CSP page size]; a PSD document has a width and height [PSD spec]; each Photoshop artboard has its own size [Photoshop artboards]; a Figma page is a node with an `id` [Figma nodes] |
-| `background` | none, or an imported file's content hash and `visible`; drawn first, under every layer, at the page's origin. A page made from a file has that file as its background, at its size | Photoshop's Background is the bottom-most layer, an image has only one, and its stacking order, blending mode, and opacity can't change [Photoshop Background] |
+| `background` | none, or an imported file's content hash, `visible`, and the `region` of the file it shows when it shows only part; drawn first, under every layer, at the page's origin. A page made from a file has that file, or a region of it, as its background, at its size, so a long strip cut into pages is kept as one file | Photoshop's Background is the bottom-most layer, an image has only one, and its stacking order, blending mode, and opacity can't change [Photoshop Background]; a IIIF canvas is painted with a region of an image, selected by `xywh` [IIIF Presentation] [Media Fragments]; a Figma image paint can crop its image [Figma image paint] |
 
 ### Every layer
 
@@ -44,7 +44,7 @@ fix writes.
 | identity | a stored id that never changes, through undo and redo | PSD `lyid` [PSD spec]; Figma node `id` [Figma nodes]; Krita layer `uuid` [Krita file] |
 | `name` | string | PSD layer name [PSD spec]; Figma `name` [Figma nodes]; OpenRaster `name` [OpenRaster] |
 | `visible` | bool; hiding a group hides everything in it | PSD visible flag [PSD spec]; Figma `visible` [Figma nodes]; SVG `display: none` hides descendants [SVG rendering] |
-| `locked` | bool | Figma `locked` [Figma node properties]; PSD lock settings [PSD spec] |
+| `locked` | bool; a locked layer and everything in it take no edit but showing or hiding, and its own lock while no layer above it is locked | Figma `locked` [Figma node properties]; PSD lock settings [PSD spec]; "Locked layers can be shown or hidden" [Photoshop layers guide] |
 | `opacity` | 0 to 1 | Figma `opacity` [Figma node properties]; OpenRaster `opacity` [OpenRaster] |
 | `blend` | normal, multiply, screen, and the other standard modes; pass-through for groups | PSD blend keys [PSD spec]; Figma `BlendMode`, including `PASS_THROUGH` [Figma property types]; OpenRaster `composite-op` [OpenRaster] |
 | `attributes` | see [section 3](#3-attributes) | |
@@ -78,7 +78,12 @@ Each kind is placed the way its PSD record places it [PSD spec]:
   `[[a, b, c], [d, e, f]]`, like the PSD type layer transform
   `xx, xy, yx, yy, tx, ty`, a placed smart object's transform, and Figma
   `relativeTransform` [Figma node properties]. A block's source and translation
-  each carry one too.
+  each carry one too. A text's may add a third row `[g, h, i]` for a
+  perspective, as Skia's matrix adds one to an affine [Skia matrix], dividing
+  each mapped point by `g x + h y + i`; where that isn't positive lies past the
+  horizon and draws nothing. Photoshop keeps such a map only on a smart
+  object, as its `nonAffineTransform` corners [PSD spec], never on type, so a
+  PSD writes a text in perspective as pixels.
 - Rasters and masks sit at an integer `offset`, as a PSD layer record stores
   its bounds and Krita stores each layer's `x` and `y` [Krita file]. Moving
   one changes its offset and never resamples its pixels.
@@ -88,13 +93,15 @@ Each kind is placed the way its PSD record places it [PSD spec]:
   coordinates, as PSD stores path points against the document size.
 - Groups have no placement of their own, as PSD groups have none.
 
-`transform_layer` puts one page-space affine on a layer by its kind, as
+`transform_layer` puts one page-space map on a layer by its kind, as
 Photoshop's Free Transform transforms an image, a shape, or a path by what it
 is [Photoshop transform]: a text's, an image's, or a block's translation's
 `transform` (its source's without one) is multiplied by it, and a shape's path
-or an outline is mapped through it. A raster, a mask, and a block's clean-up or
-mask take only a whole-pixel translation, since pixels never resample, and a
-group fails, having no placement to change.
+or an outline is mapped through it. Only a text takes a perspective, since only
+its glyphs draw from outlines a perspective can bend; anything else fails on
+one. A raster, a mask, and a block's clean-up or mask take only a whole-pixel
+translation, since pixels never resample, and a group fails, having no
+placement to change.
 
 ### Text
 
@@ -105,6 +112,9 @@ translation.
 |---|---|---|
 | `content` | rich text: spans in order, each a string with its character marks and its ruby; a plain string is one unmarked span | Figma `characterStyleOverrides` and `styleOverrideTable` [Figma nodes]; Clip Studio Paint colours selected letters [CSP text editing] |
 | `ruby` | a span's: a string set small beside its characters, such as their reading; neighbouring spans with the same ruby are one base, which it's set over once, so one base can hold several styles | Clip Studio Paint's Reading string, which goes over a selected target string [CSP vertical text]; InDesign's `rubyString`, on characters and not on a character style [InDesign characters] [InDesign character styles] |
+| `orientation` | a character key: how characters stand in a vertical column, `mixed` (Latin letters and digits sideways and the rest upright, a single Latin letter or a word of capitals and digits on its own upright, a number of one or two digits and two or three `!` and `?` in one cell), `upright`, `sideways`, or `tate_chu_yoko`, side by side in one upright cell; horizontal text has no use for it | CSS `text-orientation` and `text-combine-upright: all` [CSS writing modes]; Clip Studio Paint's TateChuYoko on the selected text [CSP font]; Photoshop's Tate-Chu-Yoko and Standard Vertical Roman Alignment [Photoshop Asian type]; InDesign's `tatechuyoko`, on characters and character styles [InDesign characters] [InDesign character styles] |
+| `emphasis` | a character key: the mark set beside each character, `none` or one of CSS's five shapes, filled or open: `dot`, `circle`, `double_circle`, `triangle`, and `sesame`, and `open_dot` and so on | CSS `text-emphasis-style` [CSS text decoration]; InDesign's Kenten, one list of marks, on characters and character styles [InDesign kenten] [InDesign character styles] |
+| `tracking` | a character key: the space after each character, in thousandths of an em, negative to set them closer | Photoshop's tracking, which a negative value sets closer [Photoshop leading], and a PSD type layer stores in thousandths of an em [PSD spec]; CSS `letter-spacing` [CSS letter-spacing] |
 | `style` | the layer-wide character and paragraph values | Figma `TypeStyle` on the node [Figma property types]; Photoshop formats "selected characters or an entire type layer" [Photoshop characters] |
 | `frame` | none (point text), a box (paragraph text), or a closed path that the text fills; a box or path frame also has a `fit` and an `anchor` | Photoshop point type, paragraph type [Photoshop type], and text inside a shape [Photoshop text in shapes]; Figma `textAutoResize` `WIDTH_AND_HEIGHT` and `NONE` [Figma text resize]; Clip Studio Paint point text and text boxes [CSP text] and balloon text [CSP balloons] |
 | `fit` | `shrink` (the default): text that would overflow shrinks just enough to fit, down to half its set size, and past that it overflows; `none`: the set size always; `grow`, for a box only: the box keeps its inline size, and its block size follows the text, growing away from its `anchor`; `best`: the text grows or shrinks to the largest size the frame holds, shrinking as `shrink` does down to half its set size and then on until it fits | PowerPoint shrinks placeholder text "as you type" by default, and with fitting stopped the text "will overfill the box" [PowerPoint placeholders] [PowerPoint autofit]; Google Slides "Shrink text on overflow" and "Resize shape to fit text" [Google Slides fitting]; Keynote fits text to most text boxes by default [Keynote autosize]; Figma `HEIGHT` [Figma text resize]; InDesign Auto-Size [InDesign auto-size]; a SwiftUI minimum scale factor of 0.5 draws text "as small as half" [SwiftUI minimum scale]; Publisher's Best Fit shrinks or grows text to fill its box [Publisher copyfitting] |
@@ -113,7 +123,7 @@ translation.
 | `language` | one BCP 47 tag; `und` when undetermined | SVG `systemLanguage` [SVG structure]; C2PA `sourceLanguage` and `targetLanguage` [C2PA actions] |
 
 The character keys are font family, weight, italic, size, fill colour, stroke
-colour, and stroke width. Each is both a `style` key and a mark key, and a mark
+colour, stroke width, orientation, emphasis, and tracking. Each is both a `style` key and a mark key, and a mark
 wins over `style` for its span. Alignment is a paragraph key that lives only in
 `style` and applies to the whole text, like `textAlignHorizontal` in a Figma
 node's `TypeStyle` [Figma property types]. Its values are `start`, `center`,
@@ -125,7 +135,21 @@ Studio Paint's line space can be "a percentage of the character size" [CSP text
 frame]. Photoshop's leading [Photoshop leading] and Figma's line height [Figma
 text properties] are the same setting; manga letterers set it tighter than
 Photoshop's 120% Auto, at the size or 1 pt more, so dialogue reads evenly
-[Manga balloon basics]. Styling with no characters selected writes `style` and
+[Manga balloon basics]. `kernel` is the third key only `style` holds: the kind
+of face a text is lettered in, as its source's was, since Japanese editors set
+each kind of line in its own kind of face [Manga font kinds], and as InDesign
+applies a named character style to text [InDesign characters]. Its values are
+the 19 kernels font detection reads, as Morisawa, Founder, and DynaComware
+classify their faces [YuzuMarker kernels], grouped by look so Settings sets a
+group at once: `mincho` with `fangsong`, `kaisho`, and `textbook`; `brush` with
+the calligraphic hands, `gyosho`, `gyokai`, `sosho`, `reisho`, `tensho`,
+`kointai`, and `weibei`; `design` with `pop` and `decorative`; and `antique`,
+`gothic`, `rounded`, and `handwriting` alone. A kernel's face, for the script
+of the text's language, gives the family, weight, and italic that the text's
+`style` and marks leave out; the face is the project's `meta.styles` for that
+kernel and script, and what it leaves out is `antique`'s,
+as is a text's with no kernel. Styling with
+no characters selected writes `style` and
 drops that key's marks, so every character takes it, as Photoshop styles a
 selected type layer [Photoshop type]; styling selected characters writes marks.
 A typed character takes the marks of the one before it, or the first one's at
@@ -146,9 +170,18 @@ given a ruby on only some of its characters loses its own on the rest. White spa
 at a base's ends has no ruby. Ruby has no size or place of its own: it's half its base's size,
 over a line or on the right of a column, as JLREQ sets it in principle [JLREQ].
 
-A text holds its own values. Nothing is shared between texts, because a
-balloon's text length and size differ from its neighbours', so no one style
-fits them all.
+Orientation and emphasis are styles, unlike ruby, as Photoshop keeps
+tate-chu-yoko in a style run [Photoshop Asian type] and InDesign's character
+styles hold tate-chu-yoko and kenten [InDesign character styles], so a character
+typed beside marked ones takes their marks. `mixed` and `none` are values of
+their own, so a mark can undo a text's style, as `italic: false` does. An
+emphasis mark has no size or place of its own: it's half its character's size,
+over a line, on the right of a column, or under a Chinese line, as CSS prefers
+by language, and past a ruby on its side [CSS text decoration].
+
+A text holds its own values. Only a kernel's face is shared, and only its
+family, weight, and italic: nothing else is, because a balloon's text length and
+size differ from its neighbours', so no one style fits them all.
 
 A size is the size a text is set at. A `shrink` frame draws its spans smaller,
 all at one scale, only while they would otherwise overflow, so dialogue keeps one
@@ -389,7 +422,7 @@ fields of them.
 | Detection | the background | a `panel` for each panel it finds; a `balloon` for each balloon, inside the panel it's read in, though it crosses the border, or on the page when it's read in none; a `block` for each text or sound effect, inside its balloon if it has one, else free in its panel or on the page, with its `role`, its source's frame, tilt, and direction, and its mask; all in reading order |
 | OCR | the background inside each block's source frame | the source's `content` and `language` |
 | Inpainting | the background, each block's mask, and its balloon's outline when it has one | the block's clean-up, only in the tiles it changes |
-| Translation | the page's sources in reading order, for context, and in a balloon, the balloon's outline and its other texts | each given block's translation: `content` and `language`; its `frame`, its room in its balloon, with the margin its size needs, or its source's frame when it's free, as wide as its size needs, with `best` fit; `anchor` and `direction` |
+| Translation | the page's sources in reading order, for context, and in a balloon, the balloon's outline and its other texts | each given block's translation: `content` and `language`; its `frame`, its room in its balloon, with the margin its size needs, or its source's frame when it's free, as wide as its size needs, with `best` fit; `anchor` and `direction`; and its `kernel`, its source's as detection read it, with `weight` 700 when its source is heavier than the dialogue |
 
 Each model also writes its `c2pa` action on the layers it wrote.
 
@@ -401,6 +434,7 @@ Each model also writes its `c2pa` action on the layers it wrote.
 | Read it | Run OCR on that block | its source's wording |
 | Fix what OCR read | Edit the source in the Story panel | its source's wording |
 | Translate again after a fix | Run translation on that block | its translation's wording, placed again in its room |
+| Repair the scan outside every clean-up | Paint over it with the remove tool or the clone stamp | a raster under every other layer, which the repairs on a page share |
 | Undo an over-reaching clean-up | Paint the block's mask, or clear its clean-up, and run inpainting on it again if needed | that block's clean-up only |
 | Reletter a text | Delete its translation | the block keeps its clean-up, and its area stays clean |
 | Drop a text entirely | Delete its block | its clean-up goes with it, so the original shows again |
@@ -425,7 +459,9 @@ Each model also writes its `c2pa` action on the layers it wrote.
   its panel, before or after all the panel holds, where its reading order is
   lost, and would cut a translation that runs past the border.
 - **The background is the scan**, kept byte for byte, so clean-up lives in
-  blocks, and hiding or deleting a block shows the original under it.
+  blocks, and hiding or deleting a block shows the original under it. A repair
+  no block holds lies on a raster at the bottom of the page, under every text
+  without drawing any layer out of its order.
 - **Reading order is the tree's order.** Detection writes panels, balloons, and
   blocks in reading order, so a text sits among its panel's texts, and one read
   in no panel sits between the panels it's read between; since they rarely
@@ -479,6 +515,9 @@ agent.
   panel does. It keeps the 20 most recent steps, Photoshop's default, and lasts
   as long as the project is open, as closing a Photoshop document clears its
   states [Photoshop History panel].
+- **A preview** is the project as an edit would leave it, without the edit:
+  nothing is written and history gains no step, so a host can show a value as
+  it's dragged and edit once it's let go.
 - **No save.** Every edit is kept as it applies, so a project never has unsaved
   changes.
 - **Changes.** Each edit, undo, and redo names the pages and layers it touched
@@ -496,14 +535,16 @@ agent.
   minor version, and a reader opens any version up to its own with the same
   major version, since an addition needs no decoder. Writing to an older file
   raises its version, so an older build refuses what it can't read as too new.
-  A change that removes or redefines core data raises the major version, and
+  What a version added to the tables, such as the project's `meta` column, an
+  older file takes in that write's transaction, so one that fails leaves the
+  file as it was, and reads as its default until then. A change that removes or redefines core data raises the major version, and
   once a release has written a version, the change ships an upgrade to it. The
   patch stays 0, since stored data has no bug fixes. A newer version, a
   pre-release, or unknown core data fails to open; unknown attributes never do.
 
 ## Sources
 
-Read in October and November 2026.
+Read from October to December 2026.
 
 - Adobe: [PSD spec], [Photoshop Background], [Photoshop type], [Photoshop
   characters], [Photoshop type shortcuts], [Photoshop text in shapes],
@@ -511,9 +552,11 @@ Read in October and November 2026.
   [Photoshop Smart Object copies], [Photoshop artboards], [Photoshop Generative
   Fill], [Photoshop Content-Aware Fill], [Photoshop Content Credentials],
   [Photoshop leading], [Photoshop History panel], [Photoshop combine
-  variations], [Photoshop transform], [Lightroom masking],
+  variations], [Photoshop transform], [Photoshop layers guide],
+  [Lightroom masking],
   [InDesign auto-size], [InDesign alignment], [InDesign characters], [InDesign
-  character styles], [Acrobat OCR]
+  character styles], [InDesign styles], [InDesign kenten], [Photoshop Asian
+  type], [Acrobat OCR]
 - Clip Studio Paint: [CSP pages], [CSP page size], [CSP layers], [CSP layer
   masks], [CSP file objects], [CSP text], [CSP text editing], [CSP vertical
   text], [CSP balloons], [CSP text frame], [CSP text tool], [CSP font], [CSP
@@ -523,17 +566,19 @@ Read in October and November 2026.
   plugin data], [Figma multiplayer]
 - Microsoft: [PowerPoint placeholders], [PowerPoint autofit], [OOXML anchor],
   [OOXML autofit], [Publisher copyfitting]
-- Google and Apple: [Google Slides fitting], [Keynote autosize], [SwiftUI
-  minimum scale]
+- Google and Apple: [Google Slides fitting], [Google Docs styles], [Keynote
+  autosize], [SwiftUI minimum scale]
 - W3C: [SVG structure], [SVG rendering], [SVG paths], [SVG image], [SVG text
-  inside shapes dropped], [CSS masking], [CSS text], [CSS align], [CSS
-  line-height], [CSS font synthesis], [JLREQ]
+  inside shapes dropped], [Media Fragments], [CSS masking], [CSS text], [CSS
+  letter-spacing], [CSS align], [CSS line-height], [CSS font synthesis], [CSS
+  writing modes], [CSS text decoration], [JLREQ]
 - Document and translation formats: [PAGE-XML], [XLIFF]
 - Lettering and manga translation: [Comics Kingdom], [Manga balloon basics],
-  [Search and Destroy letters], [Manga translation II]
-- Others: [OpenRaster], [Krita layers], [Krita file], [Krita tiles], [GIMP
+  [Search and Destroy letters], [Manga translation II], [Manga font kinds],
+  [YuzuMarker kernels]
+- Others: [IIIF Presentation], [OpenRaster], [Krita layers], [Krita file], [Krita tiles], [GIMP
   XCF], [GIMP parasites], [Blender custom properties], [C2PA actions],
-  [SemVer], [RFC 7396]
+  [SemVer], [RFC 7396], [MBTiles], [Skia matrix]
 
 [PSD spec]: https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/
 [Photoshop Background]: https://web.archive.org/web/20241224024227/https://helpx.adobe.com/photoshop/using/layer-basics.html
@@ -552,9 +597,14 @@ Read in October and November 2026.
 [InDesign alignment]: https://helpx.adobe.com/indesign/using/aligning-text.html
 [InDesign characters]: https://developer.adobe.com/indesign/dom/api/c/Character/
 [InDesign character styles]: https://developer.adobe.com/indesign/dom/api/c/CharacterStyle/
+[InDesign styles]: https://helpx.adobe.com/sg/indesign/using/paragraph-character-styles.html
+[InDesign kenten]: https://helpx.adobe.com/indesign/desktop/language-and-proofing/chinese-japanese-and-korean/apply-kenten-to-text.html
+[Photoshop Asian type]: https://helpx.adobe.com/photoshop-elements/using/asian-type.html
+[Google Docs styles]: https://support.google.com/docs/answer/1663349
 [Photoshop transform]: https://helpx.adobe.com/photoshop/using/free-transformations-images-shapes-paths.html
 [Photoshop leading]: https://helpx.adobe.com/photoshop/desktop/text-typography/characters-glyphs/adjust-line-and-character-spacing.html
 [Photoshop History panel]: https://helpx.adobe.com/photoshop/desktop/get-started/set-up-toolbars-panels/history-panel-overview.html
+[Photoshop layers guide]: https://digitalliteracy.blogs.wesleyan.edu/files/2018/08/PS-How-to-use-layers-2018.pdf
 [CSP pages]: https://help.clip-studio.com/en-us/manual_en/570_pages/Management_Files_and_Page_Files.htm
 [CSP page size]: https://help.clip-studio.com/en-us/manual_en/210_file/Change_canvas_size_and_settings.htm
 [CSP layers]: https://help.clip-studio.com/en-us/manual_en/180_layers/Basic_operations.htm
@@ -593,19 +643,28 @@ Read in October and November 2026.
 [SVG paths]: https://www.w3.org/TR/SVG2/paths.html
 [SVG image]: https://www.w3.org/TR/SVG2/embedded.html#ImageElement
 [SVG text inside shapes dropped]: https://github.com/w3c/svgwg/issues/1067
+[Media Fragments]: https://www.w3.org/TR/media-frags/#naming-space
 [CSS masking]: https://www.w3.org/TR/css-masking-1/#the-mask-composite
 [CSS text]: https://www.w3.org/TR/css-text-3/#text-align-property
+[CSS letter-spacing]: https://www.w3.org/TR/css-text-3/#letter-spacing-property
 [CSS align]: https://www.w3.org/TR/css-align-3/#distribution-block
 [CSS font synthesis]: https://www.w3.org/TR/css-fonts-4/#font-synthesis-intro
 [CSS line-height]: https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/line-height
+[CSS writing modes]: https://www.w3.org/TR/css-writing-modes-4/
+[CSS text decoration]: https://www.w3.org/TR/css-text-decor-3/#emphasis-marks
 [JLREQ]: https://www.w3.org/TR/jlreq/
 [PAGE-XML]: https://www.primaresearch.org/schema/PAGE/gts/pagecontent/2019-07-15/pagecontent.xsd
 [XLIFF]: https://docs.oasis-open.org/xliff/xliff-core/v2.1/os/xliff-core-v2.1-os.html#segment
 [Comics Kingdom]: https://comicskingdom.com/trending/blog/2024/07/22/do-you-speak-comics-part-2-balloons-and-bubbles
 [Manga balloon basics]: https://www.linkedin.com/pulse/manga-lettering-balloon-basics-phil-christie
 [Search and Destroy letters]: https://yattatachi.com/the-manga-letters-search-and-destroy
+[Manga font kinds]: https://manga.jp.net/knowhow/150924font/
+[YuzuMarker kernels]: https://huggingface.co/mayocream/yuzumarker-fontdetection/tree/c58f09e7151904f5b6d3f1e6c5678558a16d5ea9
 [Manga translation II]: https://wordswithoutborders.org/read/article/2009-02/manga-translation-only-poets-need-apply-part-ii/
+[IIIF Presentation]: https://iiif.io/api/presentation/3.0/#57-annotation
 [OpenRaster]: https://www.openraster.org/baseline/layer-stack-spec.html
+[MBTiles]: https://github.com/mapbox/mbtiles-spec/blob/682fed797a346a41cecf123484f3f214f05b5b57/1.3/spec.md#metadata
+[Skia matrix]: https://api.skia.org/classSkMatrix.html
 [Krita layers]: https://docs.krita.org/en/reference_manual/layers_and_masks.html
 [Krita file]: https://invent.kde.org/graphics/krita/-/blob/master/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
 [Krita tiles]: https://invent.kde.org/graphics/krita/-/blob/master/libs/image/tiles3/swap/kis_tile_compressor_2.cpp

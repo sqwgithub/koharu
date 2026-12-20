@@ -19,7 +19,8 @@ use serde_rusqlite::from_rows;
 use serde_with::{json::JsonString, serde_as};
 
 use crate::{
-    Content, Error, ExternalImage, Hash, LayerId, Page, PageId, Project, ProjectId, Result, Uuid,
+    Content, Error, ExternalImage, Hash, LayerId, Meta, Page, PageId, Project, ProjectId, Result,
+    Uuid, migrations,
     project::{TileMap, depth_first, ids},
     tiles,
 };
@@ -28,17 +29,12 @@ use crate::{
 /// on it, so opening refuses any other database before reading its rows.
 const APPLICATION_ID: i32 = 0x4B48_5255;
 /// The format version this build writes.
-const VERSION: Version = Version::new(1, 7, 0);
+const VERSION: Version = Version::new(1, 8, 0);
 const HAS_SUGGESTION_REVIEWS: Version = Version::new(1, 5, 0);
-const SUGGESTION_REVIEWS_TABLE: &str = "CREATE TABLE IF NOT EXISTS suggestion_reviews(id INTEGER PRIMARY KEY CHECK(id = 1), reviews TEXT NOT NULL) STRICT";
 const HAS_PROJECT_DATA: Version = Version::new(1, 1, 0);
 const HAS_GLOSSARY_CANDIDATES: Version = Version::new(1, 2, 0);
 const HAS_PROJECT_OPTIONS: Version = Version::new(1, 3, 0);
 const LAYER_SFX: Version = Version::new(1, 5, 0);
-const PROJECT_OPTIONS_TABLE: &str = "CREATE TABLE project_options(id INTEGER PRIMARY KEY CHECK(id = 1), glossary_input TEXT) STRICT";
-const GLOSSARY_TABLE: &str = "CREATE TABLE IF NOT EXISTS glossary(id INTEGER PRIMARY KEY CHECK(id = 1), entries TEXT NOT NULL) STRICT";
-const CANDIDATES_TABLE: &str = "CREATE TABLE IF NOT EXISTS glossary_candidates(id INTEGER PRIMARY KEY CHECK(id = 1), entries TEXT NOT NULL) STRICT";
-const EXTERNAL_TABLE: &str = "CREATE TABLE IF NOT EXISTS external_images(hash TEXT PRIMARY KEY, source TEXT NOT NULL) STRICT";
 // Legacy filters hid the entire block in addition to its layer eye.
 const LEGACY_PAGES: &str = indoc! {"
     SELECT id, json_remove(page, '$.sfx_visibility', '$.hide_sfx') AS page,
@@ -55,7 +51,12 @@ const PAGE_SIZE: u32 = 16384;
 /// quarter of a page before spilling, which read tiles five times slower when
 /// tried, and a page's row holds its whole layer tree.
 const SCHEMA: &str = indoc! {"
-    CREATE TABLE project(id TEXT PRIMARY KEY, version TEXT NOT NULL, pages TEXT NOT NULL) STRICT;
+    CREATE TABLE project(
+      id TEXT PRIMARY KEY,
+      version TEXT NOT NULL,
+      pages TEXT NOT NULL,
+      meta TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE pages(id TEXT PRIMARY KEY, page TEXT NOT NULL) STRICT;
     CREATE TABLE tiles(
       layer TEXT NOT NULL,
@@ -72,13 +73,17 @@ const SCHEMA: &str = indoc! {"
     CREATE TABLE project_options(id INTEGER PRIMARY KEY CHECK(id = 1), glossary_input TEXT) STRICT;
 "};
 
+/// The project row, as any version this build reads holds it: a column a
+/// version before it added is missing.
 #[serde_as]
 #[derive(Deserialize)]
 struct ProjectRow {
     id: ProjectId,
-    version: String,
     #[serde_as(as = "JsonString")]
     pages: Vector<PageId>,
+    #[serde_as(as = "Option<JsonString>")]
+    #[serde(default)]
+    meta: Option<Meta>,
 }
 
 #[serde_as]
@@ -142,13 +147,13 @@ fn json(value: &impl serde::Serialize) -> String {
 }
 
 impl Store {
-    /// Creates a project at `path`, and fails if `path` exists. A create that
-    /// fails removes the file, which would refuse both another create and an
-    /// open, and its journals, which SQLite would replay into the next
-    /// project made there.
-    pub(crate) fn create(path: &Path) -> Result<(Self, Project)> {
+    /// Creates a project at `path` holding `meta`, and fails if `path` exists.
+    /// A create that fails removes the file, which would refuse both another
+    /// create and an open, and its journals, which SQLite would replay into
+    /// the next project made there.
+    pub(crate) fn create(path: &Path, meta: Meta) -> Result<(Self, Project)> {
         fs_err::File::create_new(path)?;
-        let created = Self::initialize(path);
+        let created = Self::initialize(path, meta);
         if created.is_err() {
             // What can't be removed doesn't change what failed.
             let _ = Self::remove(path);
@@ -173,7 +178,7 @@ impl Store {
         Ok(())
     }
 
-    fn initialize(path: &Path) -> Result<(Self, Project)> {
+    fn initialize(path: &Path, meta: Meta) -> Result<(Self, Project)> {
         let conn = Connection::open_with_flags(path, flags())?;
         configure(&conn)?;
         conn.execute_batch(&format!(
@@ -183,13 +188,15 @@ impl Store {
              PRAGMA application_id={APPLICATION_ID};
              {SCHEMA}"
         ))?;
-        let project = Project::new(ProjectId(Uuid::now_v7()));
+        let mut project = Project::new(ProjectId(Uuid::now_v7()));
+        project.meta = meta;
         conn.execute(
-            "INSERT INTO project VALUES (?1, ?2, ?3)",
+            "INSERT INTO project VALUES (?1, ?2, ?3, ?4)",
             params![
                 project.id.to_string(),
                 VERSION.to_string(),
-                json(&project.order)
+                json(&project.order),
+                json(&project.meta),
             ],
         )?;
         Ok((
@@ -200,9 +207,10 @@ impl Store {
         ))
     }
 
-    /// Opens a project and takes its lock. Nothing is written until the file
+    /// Opens a project and takes its lock, `meta` standing for what a file
+    /// from before projects held it lacks. Nothing is written until the file
     /// has shown it is a valid project this build reads.
-    pub(crate) fn open(path: &Path) -> Result<(Self, Project)> {
+    pub(crate) fn open(path: &Path, meta: Meta) -> Result<(Self, Project)> {
         let conn = Connection::open_with_flags(path, flags())?;
         let opening = |error: rusqlite::Error| match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
@@ -218,7 +226,7 @@ impl Store {
         if application_id != APPLICATION_ID {
             return Err(Error::corrupt("this is not a Koharu project"));
         }
-        let project = load(&conn)?;
+        let project = load(&conn, meta)?;
         sweep(&conn, &project)?;
         Ok((
             Self {
@@ -249,9 +257,32 @@ impl Store {
         hashes.into_iter().map(|hash| blob(&conn, hash)).collect()
     }
 
+    /// A write, which first makes the file this build's: it takes the
+    /// migrations since its own version, then this build's version,
+    /// so an older build refuses it as too new rather than as corrupt, and
+    /// then the project row whole, since reading filled in what it lacked. A
+    /// write that fails leaves the file as it was.
     pub(crate) fn begin(&mut self) -> Result<Tx<'_>> {
         let conn = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
-        Ok(Tx(conn.transaction()?))
+        let tx = conn.transaction()?;
+        let stored: String = tx.query_row("SELECT version FROM project", [], |row| row.get(0))?;
+        // Opening refused a version this build can't read.
+        let stored = Version::parse(&stored).map_err(Error::corrupt)?;
+        let upgraded = stored != VERSION;
+        if upgraded {
+            migrations::migrate(&tx, &stored)?;
+            tx.execute("UPDATE project SET version = ?1", [VERSION.to_string()])?;
+        }
+        Ok(Tx { tx, upgraded })
+    }
+
+    /// A write that's never kept, which leaves out the upgrade `begin` makes.
+    pub(crate) fn trial(&mut self) -> Result<Tx<'_>> {
+        let conn = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
+        Ok(Tx {
+            tx: conn.transaction()?,
+            upgraded: false,
+        })
     }
 }
 
@@ -315,32 +346,28 @@ fn blob(conn: &Connection, hash: &Hash) -> Result<Vec<u8>> {
         .ok_or_else(|| Error::NotFound(format!("file {hash}")))
 }
 
-fn load(conn: &Connection) -> Result<Project> {
-    let mut statement = conn.prepare("SELECT id, version, pages FROM project")?;
+fn load(conn: &Connection, meta: Meta) -> Result<Project> {
+    let one = || Error::corrupt("a project has one project row");
+    // A reader opens any version up to its own with the same major version,
+    // since an addition needs no decoder. The rows of any other version mean
+    // something this build can't know, so only its version is read.
+    let version: String = conn
+        .query_row("SELECT version FROM project", [], |row| row.get(0))
+        .optional()?
+        .ok_or_else(one)?;
+    let stored = Version::parse(&version).map_err(|_| Error::Version(version.clone()))?;
+    if stored.major != VERSION.major || stored > VERSION || !stored.pre.is_empty() {
+        return Err(Error::Version(version));
+    }
+    let mut statement = conn.prepare("SELECT * FROM project")?;
     let rows: Vec<ProjectRow> =
         from_rows(statement.query([])?).collect::<std::result::Result<_, _>>()?;
-    let [row] = <[ProjectRow; 1]>::try_from(rows)
-        .map_err(|_| Error::corrupt("a project has one project row"))?;
-    // A reader opens any version up to its own with the same major version.
-    let stored = Version::parse(&row.version).map_err(|_| Error::Version(row.version.clone()))?;
-    let readable = { stored.major == VERSION.major && stored <= VERSION && stored.pre.is_empty() };
-    if !readable {
-        return Err(Error::Version(row.version));
-    }
+    let [row] = <[ProjectRow; 1]>::try_from(rows).map_err(|_| one())?;
     let mut project = Project::new(row.id);
     project.order = row.pages;
-    // Both builds wrote 1.1.0: upstream added ruby and the fork added two tables.
-    // One table on its own would be an incomplete fork file.
-    let has_project_data = if stored == HAS_PROJECT_DATA {
-        let tables: u32 = conn.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('glossary', 'external_images')",
-            [],
-            |row| row.get(0),
-        )?;
-        tables != 0
-    } else {
-        stored > HAS_PROJECT_DATA
-    };
+    // The fork and upstream used the same version numbers through 1.7.
+    let has_project_data = stored >= VERSION || (stored >= HAS_PROJECT_DATA && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('glossary','external_images'))", [], |row| row.get::<_,bool>(0))?);
     if has_project_data {
         let entries: Option<String> = conn
             .query_row("SELECT entries FROM glossary WHERE id = 1", [], |row| {
@@ -360,7 +387,7 @@ fn load(conn: &Connection) -> Result<Project> {
             project.external.insert(row.hash, row.source);
         }
     }
-    if stored >= HAS_SUGGESTION_REVIEWS {
+    if has_project_data && stored >= HAS_SUGGESTION_REVIEWS {
         let data: Option<String> = conn
             .query_row(
                 "SELECT reviews FROM suggestion_reviews WHERE id = 1",
@@ -373,7 +400,7 @@ fn load(conn: &Connection) -> Result<Project> {
                 std::sync::Arc::new(serde_json::from_str(&data).map_err(Error::corrupt)?);
         }
     }
-    if stored >= HAS_GLOSSARY_CANDIDATES {
+    if has_project_data && stored >= HAS_GLOSSARY_CANDIDATES {
         let entries: Option<String> = conn
             .query_row(
                 "SELECT entries FROM glossary_candidates WHERE id = 1",
@@ -389,7 +416,7 @@ fn load(conn: &Connection) -> Result<Project> {
             project.glossary_candidates = candidates.into();
         }
     }
-    if stored >= HAS_PROJECT_OPTIONS {
+    if has_project_data && stored >= HAS_PROJECT_OPTIONS {
         let input: Option<String> = conn
             .query_row(
                 "SELECT glossary_input FROM project_options WHERE id = 1",
@@ -403,8 +430,9 @@ fn load(conn: &Connection) -> Result<Project> {
             .transpose()
             .map_err(Error::corrupt)?;
     }
+    project.meta = row.meta.unwrap_or(meta);
 
-    let hidden = if stored >= HAS_PROJECT_OPTIONS && stored < LAYER_SFX {
+    let hidden = if has_project_data && stored >= HAS_PROJECT_OPTIONS && stored < LAYER_SFX {
         conn.query_row(
             "SELECT hide_sfx FROM project_options WHERE id = 1",
             [],
@@ -415,12 +443,12 @@ fn load(conn: &Connection) -> Result<Project> {
     } else {
         false
     };
-    let mut statement = conn.prepare(if stored < LAYER_SFX {
+    let mut statement = conn.prepare(if has_project_data && stored < LAYER_SFX {
         LEGACY_PAGES
     } else {
         "SELECT id, page, 0 AS hide_sfx FROM pages"
     })?;
-    let rows = if stored < LAYER_SFX {
+    let rows = if has_project_data && stored < LAYER_SFX {
         statement.query([hidden])?
     } else {
         statement.query([])?
@@ -448,7 +476,8 @@ fn load(conn: &Connection) -> Result<Project> {
     let mut statement = conn.prepare("SELECT layer, x, y, hash FROM tiles")?;
     for row in from_rows::<TileRow>(statement.query([])?) {
         let row = row?;
-        if !fits(row.x) || !fits(row.y) {
+        let inside = fits(row.x) && fits(row.y);
+        if !inside {
             return Err(Error::corrupt(format!(
                 "a tile of layer {} sits out of range",
                 row.layer
@@ -465,29 +494,34 @@ fn load(conn: &Connection) -> Result<Project> {
 
 /// A write in progress. Dropping it without `commit` rolls it back, blobs
 /// included.
-pub(crate) struct Tx<'c>(Transaction<'c>);
+pub(crate) struct Tx<'c> {
+    tx: Transaction<'c>,
+    /// Whether this write upgrades the file, whose project row it writes
+    /// whole.
+    upgraded: bool,
+}
 
 impl Tx<'_> {
     pub(crate) fn commit(self) -> Result<()> {
-        Ok(self.0.commit()?)
+        Ok(self.tx.commit()?)
     }
 
     /// Stores `bytes` under their hash, once.
     pub(crate) fn put_blob(&self, bytes: &[u8]) -> Result<Hash> {
         let hash = Hash::of(bytes);
-        self.0
+        self.tx
             .prepare_cached("INSERT OR IGNORE INTO blobs VALUES (?1, ?2)")?
             .execute(params![hash.to_string(), bytes])?;
         Ok(hash)
     }
 
     pub(crate) fn blob(&self, hash: &Hash) -> Result<Vec<u8>> {
-        blob(&self.0, hash)
+        blob(&self.tx, hash)
     }
 
     pub(crate) fn has_blob(&self, hash: &Hash) -> Result<bool> {
         Ok(self
-            .0
+            .tx
             .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1")?
             .exists([hash.to_string()])?)
     }
@@ -495,26 +529,15 @@ impl Tx<'_> {
     /// Writes what differs between `before`, as the file holds it, and
     /// `after`. `OrdMap::diff` skips the parts the two share.
     pub(crate) fn write_diff(&self, before: &Project, after: &Project) -> Result<()> {
-        let conn = &self.0;
-        // The rows written are this build's version, so the file becomes it,
-        // and an older build refuses it as too new rather than as corrupt.
-        let upgraded = conn
-            .prepare_cached("UPDATE project SET version = ?1 WHERE version <> ?1")?
-            .execute([VERSION.to_string()])?;
-        if upgraded != 0 {
-            conn.execute_batch(GLOSSARY_TABLE)?;
-            conn.execute_batch(EXTERNAL_TABLE)?;
-            conn.execute_batch(CANDIDATES_TABLE)?;
-            conn.execute_batch(SUGGESTION_REVIEWS_TABLE)?;
-            conn.execute_batch("DROP TABLE IF EXISTS project_options")?;
-            conn.execute_batch(PROJECT_OPTIONS_TABLE)?;
-            // All legacy pages lose their filter, including those untouched by this edit.
+        let conn = &self.tx;
+        if self.upgraded {
+            // Untouched pages must also retain legacy sound-effect visibility.
             let mut update = conn.prepare("UPDATE pages SET page = ?1 WHERE id = ?2")?;
             for (id, page) in &before.pages {
                 update.execute(params![json(page), id.to_string()])?;
             }
         }
-        if upgraded != 0 || before.glossary_input != after.glossary_input {
+        if self.upgraded || before.glossary_input != after.glossary_input {
             conn.prepare_cached("INSERT OR REPLACE INTO project_options VALUES (1, ?1)")?
                 .execute([after.glossary_input.map(|hash| hash.to_string())])?;
         }
@@ -546,7 +569,11 @@ impl Tx<'_> {
                 }
             }
         }
-        if before.order != after.order {
+        if self.upgraded || before.meta != after.meta {
+            conn.prepare_cached("UPDATE project SET meta = ?1")?
+                .execute([json(&after.meta)])?;
+        }
+        if self.upgraded || before.order != after.order {
             conn.prepare_cached("UPDATE project SET pages = ?1")?
                 .execute([json(&after.order)])?;
         }
@@ -586,12 +613,12 @@ impl Tx<'_> {
                     new: ((x, y), hash),
                     ..
                 } => {
-                    self.0
+                    self.tx
                         .prepare_cached("INSERT OR REPLACE INTO tiles VALUES (?1, ?2, ?3, ?4)")?
                         .execute(params![layer, x, y, hash.to_string()])?;
                 }
                 DiffItem::Remove((x, y), _) => {
-                    self.0
+                    self.tx
                         .prepare_cached("DELETE FROM tiles WHERE layer = ?1 AND x = ?2 AND y = ?3")?
                         .execute(params![layer, x, y])?;
                 }

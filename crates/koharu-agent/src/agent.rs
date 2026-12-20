@@ -19,7 +19,7 @@ use rig_agent::{
         InvalidToolCallReason, MultiTurnStreamItem, OutcomeAction, OutcomeEvent, RequestPatch,
     },
     completion::PromptError,
-    tool::server::ToolServer,
+    tool::{ToolSet, server::ToolServer},
 };
 use rig_core::{
     completion::{Document, GenerationOptions, Message, Reasoning, Usage},
@@ -81,6 +81,7 @@ type Events = Arc<dyn Fn(Event) + Send + Sync>;
 /// The agent's conversation about one open project, on one model.
 pub struct Agent {
     tools: Tools,
+    toolset: ToolSet,
     model: DynModel<Completion>,
     context: Context,
     config: AgentConfig,
@@ -95,9 +96,17 @@ enum Failure {
 }
 
 impl Agent {
-    pub fn new(tools: Tools, model: DynModel<Completion>, context: Context) -> Self {
+    /// The conversation about `tools`' project, calling the tools in
+    /// `toolset`: the agent's own and the app's.
+    pub fn new(
+        tools: Tools,
+        toolset: ToolSet,
+        model: DynModel<Completion>,
+        context: Context,
+    ) -> Self {
         Self {
             tools,
+            toolset,
             model,
             context,
             config: AgentConfig::default(),
@@ -144,7 +153,7 @@ impl Agent {
             seen: earlier,
             usage: Usage::default(),
         }));
-        let toolset = Tools::toolset();
+        let toolset = self.toolset.clone();
         let calls = Calls {
             schemas: toolset
                 .tool_definitions()
@@ -375,8 +384,11 @@ mod tests {
     /// Tools on a project with one page, and the page.
     fn project() -> (tempfile::TempDir, Tools, koharu_scene::PageId) {
         let dir = tempfile::tempdir().expect("a folder");
-        let mut session =
-            koharu_scene::Session::create(dir.path().join("test.khr")).expect("a project");
+        let mut session = koharu_scene::Session::create(
+            dir.path().join("test.khr"),
+            koharu_scene::Meta::default(),
+        )
+        .expect("a project");
         let page = json!({"op": "add_page", "index": 0, "size": {"width": 100, "height": 100}});
         let change = session
             .apply(koharu_scene::Edit {
@@ -390,7 +402,7 @@ mod tests {
         let tools = Tools::new(
             Arc::new(parking_lot::Mutex::new(session)),
             koharu_pipeline::Pipeline::new(koharu_pipeline::PipelineConfig::default()),
-            koharu_renderer::Renderer::new(koharu_renderer::RendererConfig::default()),
+            koharu_renderer::Renderer::new(),
         );
         (dir, tools, id)
     }
@@ -431,7 +443,12 @@ mod tests {
             call("1", "get_page", json!({"page": page})),
             reply("The page is empty."),
         ]);
-        let mut agent = Agent::new(tools, model.clone().erase(), Context::default());
+        let mut agent = Agent::new(
+            tools,
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
         let events = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&events);
         let answer = agent
@@ -470,7 +487,12 @@ mod tests {
             call("2", "get_page", json!({"page": page})),
             reply("Done."),
         ]);
-        let mut agent = Agent::new(tools, model.clone().erase(), Context::default());
+        let mut agent = Agent::new(
+            tools,
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
         let answer = agent
             .run("Read the page.", |_| {})
             .await
@@ -503,7 +525,7 @@ mod tests {
             })
             .collect();
         context.record([(earlier, usage(10_000))]);
-        let mut agent = Agent::new(tools, model.clone().erase(), context);
+        let mut agent = Agent::new(tools, Tools::toolset(), model.clone().erase(), context);
         let answer = agent
             .run("Read the page.", |_| {})
             .await
@@ -525,7 +547,12 @@ mod tests {
         let (_dir, tools, _) = project();
         let overflow = MockStreamEvent::Error(MockError::request("the prompt is too long"));
         let model = model(vec![vec![overflow], reply("Done.")]);
-        let mut agent = Agent::new(tools, model.clone().erase(), Context::default());
+        let mut agent = Agent::new(
+            tools,
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
         let answer = agent.run("Go on.", |_| {}).await.expect("an answer");
         assert_eq!(answer, "Done.");
         assert_eq!(model.request_count(), 2);

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use futures::{StreamExt as _, stream};
 use koharu_extensions::{Chapter, Extension, PageSide, ReadingDirection};
 use koharu_scene::{Created, Edit, Hash, Op, PageId, Session};
 use parking_lot::Mutex;
@@ -14,7 +15,7 @@ use specta::Type;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
-use crate::{app::App, events};
+use crate::{app::App, events, profile, strip::Strip};
 
 /// The most bytes of a series and title a project's name keeps, so its path
 /// stays under Windows' 260 characters, and its file's name under the 255
@@ -36,7 +37,8 @@ pub struct Reading {
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Loading {
-    /// Its pages in the project so far, and in the chapter.
+    /// Its pages loaded so far, and in the chapter: for a webtoon, the
+    /// site's slices, not the pages they're cut into.
     pub loaded: u32,
     pub total: u32,
     /// Why it stopped, when it failed.
@@ -54,42 +56,49 @@ pub async fn read(
 ) -> Result<Reading> {
     let chapter = extension.chapter(&http, url).await?;
     let name = name(&chapter, url);
-    tracing::info!(pages = chapter.pages.len(), "read chapter");
     let reading = Reading {
         project: name.clone(),
         direction: chapter.direction,
         first_page: chapter.first_page,
     };
+    // Once a chapter has a project, its pages belong to the user. Even an
+    // empty or interrupted import opens as-is without asking for page data.
+    let existing = app.library.exists(&name)?;
+    let pages = if existing {
+        None
+    } else {
+        Some(chapter.pages.await?)
+    };
     let opening = Arc::clone(app);
     let opened = name.clone();
     tokio::task::spawn_blocking(move || {
-        let session = opening.library.open_or_create(&opened)?;
+        let session = if existing {
+            opening.library.open(&opened)?
+        } else {
+            opening.library.create(&opened)?
+        };
         opening.open(opened, session)
     })
     .await??;
-    let total = u32::try_from(chapter.pages.len())?;
-    let telling = Arc::clone(app);
-    let loading = AbortOnDropHandle::new(tokio::spawn(load(
-        extension,
-        http,
-        chapter,
-        app.session()?,
-        move |loaded, error| {
+    let Some(pages) = pages else {
+        return Ok(reading);
+    };
+    let total = u32::try_from(pages.len())?;
+    tracing::info!(pages = total, "read chapter");
+    let mut current = app.project.lock();
+    if let Some(project) = current.as_mut().filter(|project| project.name == name) {
+        let placing = Placing::new(Arc::clone(&project.session), reading.direction);
+        let telling = Arc::clone(app);
+        let tell = move |loaded, error| {
             let loading = Loading {
                 loaded,
                 total,
                 error,
             };
             telling.emit(events::CHAPTER, loading);
-        },
-    )));
-    if let Some(project) = app
-        .project
-        .lock()
-        .as_mut()
-        .filter(|project| project.name == name)
-    {
-        project.loading = Some(loading);
+        };
+        let loading = tokio::spawn(load(extension, http, pages, placing, tell));
+        project.loading = Some(AbortOnDropHandle::new(loading));
     }
     Ok(reading)
 }
@@ -121,47 +130,87 @@ fn name(chapter: &Chapter, url: &Url) -> String {
     sanitize_filename::sanitize_with_options(name, options)
 }
 
-/// Loads `chapter`'s pages into `session` in order, through `extension` and
-/// `http`, telling `tell` how many are in after each, and why it stopped
-/// when one fails.
+/// Overlap page requests while one writer feeds the strip and project in
+/// reading order. Closing the project drops the pending tasks.
 async fn load(
     extension: &'static dyn Extension,
     http: reqwest::Client,
-    chapter: Chapter,
-    session: Arc<Mutex<Session>>,
+    pages: Vec<String>,
+    mut placing: Placing,
     tell: impl Fn(u32, Option<String>) + Send,
 ) {
+    let total = pages.len();
+    let mut downloads = stream::iter(pages)
+        .map(|page| {
+            let http = http.clone();
+            AbortOnDropHandle::new(tokio::spawn(
+                async move { extension.page(&http, &page).await },
+            ))
+        })
+        .buffered(8);
     let mut loaded = 0;
-    let mut previous = None;
     tell(loaded, None);
-    for page in &chapter.pages {
-        match self::page(extension, &http, page, &session, previous).await {
-            Ok(page) => {
-                previous = Some(page);
-                loaded += 1;
-                tell(loaded, None);
-            }
-            Err(error) => {
-                let error = format!("failed to load page {}: {error:#}", loaded + 1);
-                tracing::error!("{error}");
-                tell(loaded, Some(error));
-                return;
-            }
+    let result = async {
+        while let Some(download) = downloads.next().await {
+            let image = download??;
+            let last = loaded as usize + 1 == total;
+            placing = tokio::task::spawn_blocking(move || {
+                placing.add(image, last)?;
+                Ok::<_, anyhow::Error>(placing)
+            })
+            .await??;
+            loaded += 1;
+            tell(loaded, None);
         }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        let error = format!("failed to load page {}: {error:#}", loaded + 1);
+        tracing::error!("{error}");
+        tell(loaded, Some(error));
     }
 }
 
-/// Loads `page`, the chapter's page after `previous`.
-async fn page(
-    extension: &dyn Extension,
-    http: &reqwest::Client,
-    page: &str,
-    session: &Arc<Mutex<Session>>,
+/// A chapter's pages going into a project in order, each after the last
+/// placed. A webtoon's pages are slices of one strip, which are cut again at
+/// its gutters as they come.
+struct Placing {
+    session: Arc<Mutex<Session>>,
     previous: Option<PageId>,
-) -> Result<PageId> {
-    let bytes = extension.page(http, page).await?;
-    let placing = Arc::clone(session);
-    tokio::task::spawn_blocking(move || place(&placing, bytes, previous)).await?
+    strip: Option<Strip>,
+}
+
+impl Placing {
+    /// Places pages in `session` from its start, through a strip when the
+    /// chapter reads top to bottom.
+    fn new(session: Arc<Mutex<Session>>, direction: Option<ReadingDirection>) -> Self {
+        Self {
+            session,
+            previous: None,
+            strip: (direction == Some(ReadingDirection::Vertical)).then(Strip::default),
+        }
+    }
+
+    /// Places the chapter's next `image`, or the pages it finishes in the
+    /// strip, and the rest after the `last`.
+    fn add(&mut self, image: Vec<u8>, last: bool) -> Result<()> {
+        let image = profile::to_srgb(image)?;
+        let pages = match &mut self.strip {
+            None => vec![image],
+            Some(strip) => {
+                let mut pages = strip.push(&image)?;
+                if last {
+                    pages.extend(strip.finish()?);
+                }
+                pages
+            }
+        };
+        for page in pages {
+            self.previous = Some(place(&self.session, page, self.previous)?);
+        }
+        Ok(())
+    }
 }
 
 /// The page the image `bytes` is: the page already made from it, or else a
@@ -193,6 +242,8 @@ fn place(session: &Mutex<Session>, bytes: Vec<u8>, previous: Option<PageId>) -> 
                 index,
                 size: None,
                 background: Some(hash),
+                region: None,
+                name: None,
             },
         ],
     })?;

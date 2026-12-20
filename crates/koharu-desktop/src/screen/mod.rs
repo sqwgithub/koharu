@@ -12,6 +12,7 @@
 mod compose;
 mod input;
 mod keys;
+mod lockstep;
 mod pace;
 mod paint;
 mod refresh;
@@ -27,9 +28,10 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use indoc::indoc;
 use koharu_canvas::{
-    Brush, Camera, Canvas, Colors, Effect, Facing, Rect, RubyEdit, Snapshot, Story, Tool, Typed,
-    Vec2,
+    Brush, Camera, Canvas, Colors, Effect, Facing, Grid, Rect, RubyEdit, Snapshot, Stamp, Story,
+    Tool, Typed, Vec2, Wand,
 };
 use koharu_renderer::Gpu;
 use koharu_scene::{Bounds, CharStyle, LayerId, PageId};
@@ -45,6 +47,7 @@ use tauri_runtime_cef::{
     },
 };
 use tokio::sync::oneshot::{self, error::TryRecvError};
+use wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
 use winit::{
     cursor::CursorIcon,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -53,8 +56,15 @@ use winit::{
     window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window},
 };
 
-use self::{compose::Compositor, input::Input, pace::Pacer, paint::Painted, shared::Importer};
-pub use self::{input::Pointer, shared::sharing};
+use self::{
+    compose::Compositor, input::Input, lockstep::Lockstep, pace::Pacer, paint::Painted,
+    shared::Importer,
+};
+pub use self::{
+    input::Pointer,
+    keys::{Place, places},
+    shared::sharing,
+};
 use crate::{app::App, events};
 
 /// The window's label in `tauri.conf.json`, and its webview's.
@@ -83,11 +93,12 @@ fn change(change: impl FnOnce(&mut Main)) {
             main.handle.clone(),
             main.moved(),
             main.selection_moved(),
+            main.scale_moved(),
             main.area_moved(),
             main.typing_moved(),
         )
     });
-    let Some((handle, camera, selection, area, typing)) = moved else {
+    let Some((handle, camera, selection, scale, area, typing)) = moved else {
         return;
     };
     if let Some(camera) = camera {
@@ -95,6 +106,9 @@ fn change(change: impl FnOnce(&mut Main)) {
     }
     if let Some(bounds) = selection {
         events::SELECTION_BOUNDS.tell(&handle, bounds);
+    }
+    if let Some(scale) = scale {
+        events::FIT_SCALE.tell(&handle, scale);
     }
     if let Some(bounds) = area {
         events::AREA.tell(&handle, bounds);
@@ -136,11 +150,37 @@ impl Screen {
         });
     }
 
-    /// Moves the canvas to the element's rectangle, in CSS pixels.
-    pub fn set_viewport(&self, viewport: Rect) {
+    /// Shows the page without the one facing it, which takes no render.
+    pub fn show_alone(&self) {
+        self.change(|main| {
+            if let Some(canvas) = &mut main.canvas {
+                canvas.face(None);
+            }
+        });
+    }
+
+    /// Moves the canvas to the element's rectangle, in CSS pixels, which the
+    /// interface's next frame lays out; none while it lays out no canvas
+    /// element.
+    pub fn set_viewport(&self, element: Option<Rect>) {
         self.change(move |main| {
+            let viewport = element.unwrap_or(Rect::ZERO);
+            // The same place again, as a resize observer's first report,
+            // brings no frame to wait for.
+            if viewport == main.viewport {
+                return;
+            }
             main.viewport = viewport;
             main.place();
+            main.lockstep.ask();
+            // The page facing the shown one is the reader's, and goes with
+            // its canvas element: the next element's layout then places the
+            // page alone as soon as it's asked for.
+            if element.is_none()
+                && let Some(canvas) = &mut main.canvas
+            {
+                canvas.face(None);
+            }
         });
     }
 
@@ -170,13 +210,20 @@ impl Screen {
         });
     }
 
-    /// Commits typing, as leaving its page does.
-    pub fn finish_typing(&self, app: Arc<App>) {
+    /// Commits typing, as leaving its page does, and returns once the commit
+    /// is in the project.
+    pub async fn finish_typing(&self, app: Arc<App>) {
         self.answer(app, |main| {
             main.canvas
                 .as_mut()
                 .map_or_else(Vec::new, Canvas::finish_typing)
         });
+        // Changes run in the order asked, so this one runs after the commit.
+        let (done, finished) = oneshot::channel();
+        self.change(move |_| {
+            let _ = done.send(());
+        });
+        let _ = finished.await;
     }
 
     /// Styles what's being typed, as the type bar asks: the selected
@@ -187,6 +234,17 @@ impl Screen {
                 && let Err(error) = canvas.style_typing(&patch)
             {
                 tracing::error!("the canvas failed to style its typing: {error:#}");
+            }
+        });
+    }
+
+    /// Shows what's being typed with values the type bar is still choosing.
+    pub fn preview_typing(&self, patch: Option<CharStyle>) {
+        self.change(move |main| {
+            if let Some(canvas) = &mut main.canvas
+                && let Err(error) = canvas.preview_typing(patch)
+            {
+                tracing::error!("the canvas failed to preview its typing: {error:#}");
             }
         });
     }
@@ -222,6 +280,24 @@ impl Screen {
         });
     }
 
+    pub fn set_wand(&self, wand: Wand) {
+        self.change(move |main| {
+            main.settings.wand = wand;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_wand(wand);
+            }
+        });
+    }
+
+    pub fn set_stamp(&self, stamp: Stamp) {
+        self.change(move |main| {
+            main.settings.stamp = stamp;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_stamp(stamp);
+            }
+        });
+    }
+
     pub fn set_colors(&self, colors: Colors) {
         self.change(move |main| {
             main.settings.colors = colors;
@@ -249,6 +325,24 @@ impl Screen {
         });
     }
 
+    pub fn set_rulers(&self, rulers: bool) {
+        self.change(move |main| {
+            main.settings.rulers = rulers;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_rulers(rulers);
+            }
+        });
+    }
+
+    pub fn set_grid(&self, grid: Grid) {
+        self.change(move |main| {
+            main.settings.grid = grid;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_grid(grid);
+            }
+        });
+    }
+
     /// Fits the page in the canvas.
     pub fn fit(&self) {
         self.change(|main| {
@@ -267,12 +361,30 @@ impl Screen {
         });
     }
 
+    /// Puts the view upright again.
+    pub fn reset_turn(&self) {
+        self.change(|main| {
+            if let Some(canvas) = &mut main.canvas {
+                canvas.reset_turn();
+            }
+        });
+    }
+
     /// The interface's selection; another layer commits typing.
     pub fn select(&self, app: Arc<App>, layers: Vec<LayerId>) {
         self.answer(app, move |main| {
             main.canvas
                 .as_mut()
                 .map_or_else(Vec::new, |canvas| canvas.select(layers))
+        });
+    }
+
+    /// Brings `layer` into view.
+    pub fn reveal(&self, layer: LayerId) {
+        self.change(move |main| {
+            if let Some(canvas) = &mut main.canvas {
+                canvas.reveal(layer);
+            }
         });
     }
 
@@ -350,6 +462,8 @@ struct Main {
     gpu: Arc<Gpu>,
     /// Tells the interface where the page shows.
     handle: AppHandle<CefRuntime>,
+    /// Whether the window has been shown, which `reveal` does.
+    revealed: bool,
     /// The webview's layout, which the runtime keeps current; set when CEF
     /// creates the browser.
     view: Option<OffscreenView>,
@@ -360,12 +474,17 @@ struct Main {
     canvas: Option<Canvas>,
     /// The canvas element's rectangle, in CSS pixels.
     viewport: Rect,
+    /// Keeps the canvas in step with the interface's frames.
+    lockstep: Lockstep,
     /// What the interface set, for a canvas made later.
     settings: Settings,
     /// The camera as the interface last heard it.
     camera: Option<Camera>,
     /// Where the selection lies on the page, as the interface last heard it.
     selection: Option<Bounds>,
+    /// The scale fitting draws the selection's text at, as the interface last
+    /// heard it.
+    scale: Option<f64>,
     /// Where the canvas's area lies on the page, as the interface last heard
     /// it.
     area: Option<Bounds>,
@@ -379,6 +498,9 @@ struct Main {
     /// The browser CEF first paints for, which input reaches through its
     /// host.
     browser: Option<Browser>,
+    /// The identifier of the browser `copy_frames` closes, which can still
+    /// paint until CEF has closed it.
+    closing: Option<i32>,
     input: Input,
     /// CEF's cursor, put back when the pointer leaves the canvas; `None`
     /// hides it.
@@ -414,9 +536,13 @@ impl Shared {
 struct Settings {
     tool: Tool,
     brush: Brush,
+    wand: Wand,
+    stamp: Stamp,
     colors: Colors,
     story: Story,
     original: bool,
+    rulers: bool,
+    grid: Grid,
 }
 
 impl Main {
@@ -447,19 +573,35 @@ impl Main {
     }
 
     fn set_canvas(&mut self, canvas: Option<Canvas>) {
+        // Typing commits into the canvas's own project, which may have closed.
+        // The same project shown again has lost its pages, and the text too.
+        if let Some(old) = &mut self.canvas
+            && canvas
+                .as_ref()
+                .is_none_or(|new| !Arc::ptr_eq(new.session(), old.session()))
+        {
+            for effect in old.finish_typing() {
+                if let Effect::Edit(edit) = effect
+                    && let Err(error) = old.session().lock().apply(edit)
+                {
+                    tracing::error!("failed to commit the canvas's typing: {error:#}");
+                }
+            }
+        }
         let (viewport, scale, settings) = (self.physical_viewport(), self.scale(), self.settings);
         self.canvas = canvas.map(|mut canvas| {
             canvas.set_viewport(viewport, scale);
             canvas.set_tool(settings.tool);
             canvas.set_brush(settings.brush);
+            canvas.set_wand(settings.wand);
+            canvas.set_stamp(settings.stamp);
             canvas.set_colors(settings.colors);
             canvas.set_story(settings.story);
             canvas.set_original(settings.original);
+            canvas.set_rulers(settings.rulers);
+            canvas.set_grid(settings.grid);
             canvas
         });
-        if self.canvas.is_none() {
-            self.camera = None;
-        }
     }
 
     /// Places the canvas in the window again, for its viewport and scale.
@@ -470,9 +612,15 @@ impl Main {
         }
     }
 
-    /// The camera, if it moved since the interface last heard it.
+    /// The camera, if it moved since the interface last heard it. While the
+    /// canvas places no page, as with no canvas element, there's none, and
+    /// the next is told afresh: the interface forgets the camera with its
+    /// canvas element.
     fn moved(&mut self) -> Option<Camera> {
-        let camera = self.canvas.as_ref()?.placement();
+        let Some(camera) = self.canvas.as_ref().and_then(Canvas::placement) else {
+            self.camera = None;
+            return None;
+        };
         (self.camera != Some(camera)).then(|| {
             self.camera = Some(camera);
             camera
@@ -490,6 +638,16 @@ impl Main {
         (self.selection != bounds).then(|| {
             self.selection = bounds;
             bounds
+        })
+    }
+
+    /// The scale fitting draws the selection's text at, if that changed since
+    /// the interface last heard it.
+    fn scale_moved(&mut self) -> Option<Option<f64>> {
+        let scale = self.canvas.as_ref().and_then(Canvas::fit_scale);
+        (self.scale != scale).then(|| {
+            self.scale = scale;
+            scale
         })
     }
 
@@ -558,12 +716,41 @@ impl Main {
             return Ok(());
         }
         let mask = shared.importer.mask(&self.gpu, &frame)?;
+        let number = self.lockstep.arrive();
         if let Some(view) = &self.view {
-            shared
-                .pacer
-                .arrive(frame, mask, info.extra.timestamp, self.frame_rate, view);
+            shared.pacer.arrive(
+                frame,
+                mask,
+                number,
+                info.extra.timestamp,
+                self.frame_rate,
+                view,
+            );
         }
+        self.reveal();
         Ok(())
+    }
+
+    /// Shows the window once the interface is drawn on it: a window shown
+    /// before that is black.
+    fn reveal(&mut self) {
+        if self.revealed {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        self.present(&window);
+        // CEF's frames are transparent until the interface paints.
+        if self.painted.alpha(0, 0) == 0 {
+            return;
+        }
+        self.revealed = true;
+        let handle = self.handle.clone();
+        // Off CEF's callback, which mustn't wait on the window's operations.
+        tauri::async_runtime::spawn(async move {
+            handle.state::<Arc<App>>().bring_forward();
+        });
     }
 
     /// Follows the window to the monitor it's on now, rendering at that
@@ -594,6 +781,14 @@ impl Main {
     /// Composites the canvas and CEF's paint on the window, and answers the
     /// waiting captures with the same frame.
     fn present(&mut self, window: &Arc<dyn Window>) {
+        // Wayland ends an app that draws on a window before it shows.
+        let wayland = matches!(
+            window.window_handle().map(|handle| handle.as_raw()),
+            Ok(RawWindowHandle::Wayland(_))
+        );
+        if wayland && window.is_visible() == Some(false) {
+            return;
+        }
         let size = window.surface_size();
         // A minimized window has no surface to draw on; the restore's
         // resize draws again.
@@ -614,6 +809,7 @@ impl Main {
             self.compositor = None;
             self.painted.view_frame = None;
             self.painted.popup_frame = None;
+            self.lockstep.lose();
             if let Some(shared) = &mut self.shared {
                 *shared = Shared::new(&self.gpu);
             }
@@ -622,9 +818,13 @@ impl Main {
                 host.invalidate(PaintElementType::POPUP);
             }
         }
-        if let Some(shared) = &mut self.shared {
-            shared.pacer.show(&mut self.painted, Instant::now());
+        if let (Some(shared), Some(view)) = (&mut self.shared, &self.view) {
+            let now = Instant::now();
+            shared
+                .pacer
+                .show(&mut self.painted, now, self.lockstep.holds(), view);
         }
+        self.lockstep.settle(self.painted.frame);
         if self.compositor.is_none() {
             match Compositor::new(&self.gpu, Arc::clone(window)) {
                 Ok(created) => self.compositor = Some(created),
@@ -634,19 +834,11 @@ impl Main {
                 }
             }
         }
-        let origin = self.physical_viewport().origin();
+        let viewport = self.physical_viewport();
         let Some(compositor) = self.compositor.as_mut() else {
             return;
         };
-        let canvas = self.canvas.as_mut().and_then(|canvas| {
-            if let Err(error) = canvas.draw() {
-                tracing::error!("failed to draw the canvas: {error:#}");
-            }
-            canvas.texture().map(|texture| {
-                let size = (f64::from(texture.width()), f64::from(texture.height()));
-                (texture, Rect::from_origin_size(origin, size))
-            })
-        });
+        let canvas = self.lockstep.picture(self.canvas.as_mut(), viewport);
         if let Err(error) = compositor.present(
             &self.gpu,
             (size.width, size.height),
@@ -723,11 +915,15 @@ fn set_cursor(window: &dyn Window, cursor: Option<CursorIcon>) {
     }
 }
 
-/// Keeps the browser the render handler is first called with.
+/// Keeps the browser the render handler is first called with, but not one
+/// that's closing, which would take the input meant for the next.
 fn remember(browser: Option<&mut Browser>) {
     if let Some(browser) = browser {
+        let identifier = browser.identifier();
         with(|main| {
-            main.browser.get_or_insert_with(|| browser.clone());
+            if main.closing != Some(identifier) {
+                main.browser.get_or_insert_with(|| browser.clone());
+            }
         });
     }
 }
@@ -814,7 +1010,8 @@ fn blink(handle: AppHandle<CefRuntime>) -> tauri::async_runtime::JoinHandle<()> 
 
 /// Opens the main window from its configuration, with one webview covering
 /// it that renders off-screen into it, as GPU textures when `shared`, and
-/// makes `screen` reach it. Runs on the main thread, in the app's setup.
+/// makes `screen` reach it; `Main::reveal` shows it. Runs on the main thread,
+/// in the app's setup.
 pub fn open(
     handle: &AppHandle<CefRuntime>,
     screen: &Screen,
@@ -825,19 +1022,23 @@ pub fn open(
     WINDOW.set(Some(Main {
         gpu,
         handle: handle.clone(),
+        revealed: false,
         view: None,
         painted: Painted::default(),
         captures: Vec::new(),
         canvas: None,
         viewport: Rect::ZERO,
+        lockstep: Lockstep::default(),
         settings: Settings::default(),
         camera: None,
         selection: None,
+        scale: None,
         area: None,
         typed: None,
         caret: None,
         blink: None,
         browser: None,
+        closing: None,
         input: Input::default(),
         web_cursor: Some(CursorIcon::Default),
         compositor: None,
@@ -861,8 +1062,6 @@ pub fn open(
     add_webview(&window, config.url.clone(), shared)?;
     #[cfg(target_os = "macos")]
     keys::take_edit_chords();
-    window.show()?;
-    window.set_focus()?;
     Ok(())
 }
 
@@ -891,9 +1090,21 @@ fn add_webview(window: &tauri::Window<CefRuntime>, url: WebviewUrl, shared: bool
         // The app's window opens no DevTools window, debug builds' Ctrl+Shift+I included;
         // their DevTools protocol on port 4000 is the runtime's, and stays.
         .devtools(false)
-        .on_page_load(|_, payload| {
-            if payload.event() == PageLoadEvent::Started {
-                focus_page();
+        // The interface is the app's window, not a browser tab, so it applies no
+        // browser zoom. Chromium zooms on any Ctrl+wheel the page doesn't cancel,
+        // and CEF offers no way to turn that off, so the page cancels each one
+        // from before its own scripts run. Its Ctrl+wheel handlers still get them.
+        .initialization_script(indoc! {"
+            addEventListener('wheel', (event) => {
+              if (event.ctrlKey) event.preventDefault()
+            }, { capture: true, passive: false })
+        "})
+        .on_page_load(|webview, payload| match payload.event() {
+            PageLoadEvent::Started => focus_page(),
+            // The canvas places itself by the page's CSS pixels at the window's
+            // scale, so a zoom Chromium kept in the profile would shrink it.
+            PageLoadEvent::Finished => {
+                let _ = webview.set_zoom(1.0);
             }
         })
         // The runtime makes the render handler, which gives the window its
@@ -923,7 +1134,7 @@ fn copy_frames() {
     let handle = with(|main| {
         main.shared.take()?;
         main.painted = Painted::default();
-        main.browser = None;
+        main.closing = main.browser.take().map(|browser| browser.identifier());
         Some(main.handle.clone())
     })
     .flatten();
@@ -968,19 +1179,19 @@ fn copy_frames() {
     });
 }
 
-/// Routes `pointer` as the main window would have, with Ctrl held for it when
-/// `ctrl`, since the window reports modifiers apart from the pointer. The
-/// debug build's `debug_pointer` calls it on the main thread.
+/// Routes `pointer` as the main window would have, with Ctrl, Alt, and Shift
+/// held for it as `ctrl`, `alt`, and `shift` say, since the window reports
+/// modifiers apart from the pointer. The debug build's `debug_pointer` calls
+/// it on the main thread.
 #[cfg(debug_assertions)]
-pub fn feed(app: &Arc<App>, pointer: Pointer, ctrl: bool) {
+pub fn feed(app: &Arc<App>, pointer: Pointer, ctrl: bool, alt: bool, shift: bool) {
     let Some(window) = with(|main| main.window()).flatten() else {
         return;
     };
-    let modifiers = if ctrl {
-        winit::keyboard::ModifiersState::CONTROL
-    } else {
-        winit::keyboard::ModifiersState::empty()
-    };
+    let mut modifiers = winit::keyboard::ModifiersState::empty();
+    modifiers.set(winit::keyboard::ModifiersState::CONTROL, ctrl);
+    modifiers.set(winit::keyboard::ModifiersState::ALT, alt);
+    modifiers.set(winit::keyboard::ModifiersState::SHIFT, shift);
     let Some(held) = with(|main| std::mem::replace(&mut main.input.modifiers, modifiers)) else {
         return;
     };
@@ -998,7 +1209,11 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
     match event {
         // The surface holds the window, which must go before the runtime
         // lets it go, and CEF's browser goes before CEF does.
-        WindowEvent::Destroyed => drop(WINDOW.take()),
+        WindowEvent::Destroyed => {
+            // As Koharu quits, what's typed goes into the project.
+            with(|main| main.set_canvas(None));
+            drop(WINDOW.take());
+        }
         WindowEvent::RedrawRequested => {
             with(|main| main.present(&window));
         }
@@ -1018,11 +1233,14 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
         }
         WindowEvent::KeyboardInput { event, .. } => input::key(app, event),
         // While the canvas types, the input method composes into it, as
-        // Photoshop's type composes inline; otherwise into the page.
+        // Photoshop's type composes inline; while a field of the page's has
+        // the focus, into the field; and otherwise nowhere. A press on the
+        // canvas blurs a field but leaves its caret, which a commit sent to
+        // the page would type into.
         WindowEvent::Ime(ime) => {
-            let mut typed = false;
+            let mut field = false;
             change(|main| {
-                let field = main.input.field;
+                field = main.input.field;
                 let Some(canvas) = main
                     .canvas
                     .as_mut()
@@ -1030,17 +1248,21 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
                 else {
                     return;
                 };
-                typed = true;
                 let composed = match ime {
                     Ime::Preedit(text, cursor) => canvas.compose(text, *cursor),
-                    Ime::Commit(text) => canvas.insert(text),
+                    // winit's commit replaces the composition without an
+                    // empty preedit first (winit-core 0.31.0-beta.5,
+                    // `Ime::Commit`), so it ends the composition here.
+                    Ime::Commit(text) => {
+                        canvas.compose("", None).and_then(|()| canvas.insert(text))
+                    }
                     _ => Ok(()),
                 };
                 if let Err(error) = composed {
                     tracing::error!("the canvas failed the input method: {error:#}");
                 }
             });
-            if !typed && let Some(host) = with(|main| main.host()).flatten() {
+            if field && let Some(host) = with(|main| main.host()).flatten() {
                 keys::send_ime(&host, ime);
             }
         }

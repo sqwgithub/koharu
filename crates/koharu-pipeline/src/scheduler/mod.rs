@@ -292,7 +292,10 @@ impl Scheduler {
                     let node = &run.graph[job];
                     let held = node.stage == Stage::Translate
                         && (waiting_for_source || self.conversations.busy(run.project));
-                    (!node.running && !held).then_some(Candidate {
+                    if node.running || held {
+                        return None;
+                    }
+                    Some(Candidate {
                         run: at,
                         job,
                         stage: node.stage,
@@ -378,6 +381,7 @@ impl Scheduler {
                     session: Arc::clone(&run.session),
                     cancel: run.cancel.clone(),
                     resume: run.resume,
+                    started: Default::default(),
                 }
             })
             .collect();

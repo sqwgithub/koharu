@@ -15,6 +15,7 @@ use crate::fonts::Font;
 mod arrange;
 mod breaks;
 mod draw;
+mod emphasis;
 mod fit;
 mod itemize;
 mod label;
@@ -25,7 +26,11 @@ mod ruby;
 mod shape;
 mod style;
 
-pub(crate) use self::{arrange::TextLayout, breaks::preload_dictionary, draw::draw};
+pub(crate) use self::{
+    arrange::TextLayout,
+    breaks::preload_dictionary,
+    draw::{bounds, draw},
+};
 pub use self::{label::Label, lettering::Lettering};
 
 /// Laid-out text, as a run of one face at one size and paint.
@@ -43,6 +48,8 @@ pub struct TextRun {
     pub fill: Color,
     /// The stroke colour and width.
     pub stroke: Option<(Color, f32)>,
+    /// The space after each character, in thousandths of an em.
+    pub tracking: f32,
 }
 
 /// What laying out a text resolved, for the inspector and PSD export.
@@ -51,6 +58,9 @@ pub struct ResolvedText {
     pub runs: Vec<TextRun>,
     /// The runs its ruby is set in, each one's range its base's.
     pub ruby: Vec<TextRun>,
+    /// The runs its emphasis marks are set in, each one's range from the
+    /// first character it marks to the last.
+    pub emphasis: Vec<TextRun>,
     /// The box the text was laid out in, in its own coordinates: the frame's
     /// box, a grown box, a path's bounds, or a point text's lines.
     pub frame: Rect,

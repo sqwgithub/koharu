@@ -1,6 +1,6 @@
 ---
 title: 'Settings'
-description: 'Find the controls for appearance, models, providers, translation, fonts, and site sign-ins.'
+description: 'Find the controls for appearance, the canvas, keyboard shortcuts, models, providers, translation, fonts, and site sign-ins.'
 ---
 
 Open **File → Settings**, the settings button in the page list, or the one on the start screen. Changes save automatically after a short delay; choose **Back to editor** to return.
@@ -9,9 +9,17 @@ Open **File → Settings**, the settings button in the page list, or the one on 
 
 Choose **Light**, **Dark**, or **System**, and the interface language. These settings do not change page rendering or the translation target language.
 
+## Canvas
+
+**Background** picks the color around the page, as Photoshop's canvas color does: **Theme**, the theme's own, **Black**, **Dark gray**, **Medium gray**, **Light gray**, or a **Custom** color. Pick one that sets a dark or a light page's edges apart. **Grid** places the grid's lines from the page's top-left corner: one every **Gridline every (px)** pixels, 100 unless you change it, with the space between two split into **Subdivisions**, 4 unless you change it, drawn fainter. Snapping takes the finer lines too. Show the grid and snap to it from the **View** menu; see [the canvas](/guides/canvas). These settings are saved on this device, not in `config.toml`.
+
+## Keyboard
+
+Lists every tool's and command's key, grouped as the menus group them, with a search by name or key. Click a key and press another to change it. A key another command has moves after Koharu asks, and **Reset all** brings back Photoshop's keys. See [keyboard shortcuts](/reference/shortcuts#changing-keys). Your keys are saved on this device, not in `config.toml`.
+
 ## Pipeline
 
-Choose a model for each stage: the detector, recognizer, inpainter, and translator. The detector has text, SFX, bubble, and panel thresholds; the inpainter has the prompt the generative models follow; the translator has **Vision**, **Reasoning**, the target language, and **Additional instructions**. The processing selector also sets the translation model and target language. See [vision and inpainting models](/models/vision) and [translation settings](/models/translation).
+Choose a model for each stage: the detector, recognizer, inpainter, and translator. The detector has **Onomatopoeia**, **Style detection**, and, under **Advanced**, **Mask dilation** and text and onomatopoeia thresholds; the inpainter has the prompt the generative models follow; the translator has **Vision**, **Reasoning**, the target language, and **Additional instructions**. The processing selector also sets the translation model and target language. See [vision and inpainting models](/models/vision) and [translation settings](/models/translation).
 
 ## Providers
 
@@ -19,7 +27,7 @@ Add API keys, sign in to subscriptions, and set base URLs for the connections li
 
 ## Renderer
 
-Set the ordered preferred fonts, CCWildWords and then Adobe 黑体 Std unless you change them. Koharu uses them for a text with no font of its own and when a font cannot supply a glyph, then falls back to system fonts. Individual text layers still own their typography.
+Set the styles each new project starts with, a script at a time, related styles listed under a heading, such as Mincho styles: Mincho, Fangsong, Regular script, and Textbook. Each style has a font menu, whose first entry, **Default**, takes Antique's font, a weight menu, and an italic toggle. Unless you change them, Latin takes the fonts scanlation groups' font guides use for each kind of line: CCWildWords for Antique, CCVictorySpeechLower for Mincho's narration, CreativeBlock BB for Gothic's shouts, Anime Ace 3 BB italic for Rounded's thoughts, Ashcan BB for Handwriting, Ninjutsu BB for Brush, Voice Activated BB for Design, Komika Slick for Pop, and ManEater BB for Kointai and Decorative. Cyrillic and Greek, which those fonts lack, take CCWildWords, italic or bold italic, and Chinese and Japanese a bundled font of each style. A blank value takes Antique's. **Restore defaults** brings every script's styles back to Koharu's own. A project keeps its own styles after that: **File → Use Default Styles** gives it these again, and a text's own font, weight, and italic still win.
 
 ## Gallery
 
@@ -45,28 +53,40 @@ context_window = 32768
 <ResponseField name='model' type='string' default='koharu-layout-highres'>
   The detector.
 </ResponseField>
-<ResponseField name='text, onomatopoeia, bubble, panel' type='number'>
-  Each kind's lowest confidence a detection keeps, from 0 to 1. Left out, the model's own.
+<ResponseField name='onomatopoeia' type='boolean' default={false}>
+  Whether sound effects get text blocks.
+</ResponseField>
+<ResponseField name='style' type='boolean' default={false}>
+  Whether YuzuMarker.FontDetection reads each text's style, which translation letters it in. Off,
+  every text takes Antique.
+</ResponseField>
+<ResponseField name='dilation' type='integer'>
+  How many pixels, from 0 to 255, each text's mask reaches past its glyphs. Left out, 3.
+</ResponseField>
+<ResponseField name='thresholds' type='table'>
+  `text` and `onomatopoeia`, each kind's lowest confidence a detection keeps, from 0 to 1, such as
+  `thresholds.text = 0.5`. Left out, the model's own, which balloons and panels always use.
 </ResponseField>
 
 ### `[pipeline.recognizer]`
 
 <ResponseField name='model' type='string' default='hayai-ocr'>
-  The recognizer: `hayai-ocr`, `manga-ocr-ar`, or `baberu-ocr`.
+  The recognizer: `hayai-ocr`, `manga-ocr-ar`, `baberu-ocr`, or `paddle-ocr-vl`.
 </ResponseField>
 
 ### `[pipeline.inpainter]`
 
 <ResponseField name='model' type='string' default='lama'>
-  What cleans pages and **Remove** strokes: `lama`, `flux3-klein`, or `qwen-image`.
+  What cleans pages and **Remove** strokes: `lama`, `flux3-klein`, `qwen-image`,
+  `qwen-image-uncensored`, or `ideogram-4.6`.
 </ResponseField>
 <ResponseField name='fill' type='string' default='flux3-klein'>
   The model **Generative Fill** last used, which it picks next time.
 </ResponseField>
 <ResponseField name='prompt' type='string'>
-  What `flux3-klein` and `qwen-image` are asked when a run brings no prompt of its own. By default,
-  to remove all the text, including dialogue, sound effects, and handwritten notes, leave speech
-  bubbles empty, and keep everything else the same.
+  What `flux3-klein`, `qwen-image`, `qwen-image-uncensored`, and `ideogram-4.6` are asked when a run
+  brings no prompt of its own. By default, to remove all the text, including dialogue, sound
+  effects, and handwritten notes, leave speech bubbles empty, and keep everything else the same.
 </ResponseField>
 
 ### `[pipeline.translator]`
@@ -99,13 +119,18 @@ One table per provider that has a server address: `ollama`, `lmstudio`, and `ope
 </ResponseField>
 <ResponseField name='context_window' type='integer'>
   The context, in tokens, an OpenAI-compatible server runs its model with, such as llama.cpp's
-  `--ctx-size`. See [translation](/how-it-works/translation#what-the-conversation-keeps).
+  `--ctx-size`. Left out, the one the server's model list gives, if any. See
+  [translation](/how-it-works/translation#what-the-history-keeps).
 </ResponseField>
 
 ### `[renderer]`
 
-<ResponseField name='font_families' type='string[]'>
-  The preferred fonts, in order. By default, `["CCWildWords", "Adobe 黑体 Std"]`.
+<ResponseField name='styles' type='table'>
+  The styles a new project starts with, each style's face in each script, under `styles.<style>.<script>`, with `family`,
+  `weight`, and `italic`, such as `styles.rounded.Latn.italic = true`. The styles are
+  `antique`, `mincho`, `fangsong`, `kaisho`, `textbook`, `gothic`, `rounded`, `handwriting`, `brush`, `gyosho`, `gyokai`, `sosho`, `reisho`, `tensho`, `kointai`, `weibei`, `design`, `pop`, and `decorative`; the scripts are ISO 15924 codes such as
+  `Latn`, `Hans`, `Hant`, and `Jpan`. Once you change one, the
+  whole table is written.
 </ResponseField>
 
 ### `[agent]`

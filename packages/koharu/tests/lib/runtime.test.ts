@@ -3,9 +3,9 @@ import { createElement, StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Providers from '@/app/providers'
-import { projectKey, queryClient, useProject, type ProjectView } from '@/lib/queries'
+import { projectKey, queryClient, usePageStory, useProject, type ProjectView } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, events, type Preferences } from '@koharu/ipc/protocol'
+import { commands, events, type Change, type Page, type Preferences } from '@koharu/ipc/protocol'
 
 vi.mock('@tauri-apps/api/core', () => ({
   Channel: class {},
@@ -23,7 +23,7 @@ function tell(name: keyof typeof events, payload: unknown): void {
 const preferences: Preferences = {
   pipeline: {},
   output: {},
-  renderer: { font_families: ['CCWildWords'] },
+  renderer: { styles: { antique: { Latn: { family: 'CCWildWords' } } } },
   agent: {},
   providers: {},
 }
@@ -38,6 +38,7 @@ function desktop(open: () => string | null) {
           id: 'project',
           version: '1',
           pages: [],
+          meta: {},
           linked_zip: false,
           linked_folder: false,
         }
@@ -145,6 +146,53 @@ describe('Tauri runtime', () => {
     act(() => tell('project', 'Book'))
 
     expect(await screen.findByText('Book')).toBeInTheDocument()
+    view.unmount()
+  })
+
+  it("drops a page's first Story read that started before a change named the page", async () => {
+    desktop(() => 'Book')
+    const page = (width: number): Page => ({
+      id: 'a',
+      size: { width, height: 100 },
+      background: null,
+      layers: [],
+    })
+    const stale = Promise.withResolvers<Page>()
+    let reads = 0
+    vi.mocked(commands.query).mockImplementation(async (request) => {
+      if (request.query === 'get_page') return ++reads === 1 ? stale.promise : page(150)
+      if (request.query === 'get_story') return []
+      if (request.query === 'get_project')
+        return {
+          id: 'book',
+          version: '1',
+          meta: {},
+          pages: [],
+          linked_zip: false,
+          linked_folder: false,
+        }
+      return { current: 0, steps: [] }
+    })
+    function Probe() {
+      return createElement('span', null, usePageStory('a').data?.page.size.width ?? 'Loading')
+    }
+    const view = render(createElement(Providers, null, createElement(Probe)))
+    await waitFor(() => expect(reads).toBe(1))
+
+    act(() =>
+      tell('change', {
+        revision: '2',
+        created: [],
+        layers: [],
+        history: { current: 1, steps: ['resize'] },
+        pages: { added: [], changed: ['a'], removed: [], reordered: false },
+      } satisfies Change),
+    )
+    expect(await screen.findByText('150')).toBeInTheDocument()
+    await act(async () => stale.resolve(page(100)))
+
+    expect(screen.getByText('150')).toBeInTheDocument()
+    expect(reads).toBe(2)
     view.unmount()
   })
 })

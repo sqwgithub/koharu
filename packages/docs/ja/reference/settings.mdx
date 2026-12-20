@@ -1,6 +1,6 @@
 ---
 title: '設定'
-description: '外観、モデル、プロバイダー、翻訳、フォント、サイトへのログインの設定を探します。'
+description: '外観、キャンバス、キーボードショートカット、モデル、プロバイダー、翻訳、フォント、サイトへのログインの設定を探します。'
 ---
 
 **ファイル → 設定**、ページ一覧の設定ボタン、またはスタート画面の設定ボタンから開きます。変更は少し待つと自動で保存されます。**エディターに戻る**で編集に戻ります。
@@ -9,9 +9,17 @@ description: '外観、モデル、プロバイダー、翻訳、フォント、
 
 **ライト**、**ダーク**、**システム**のテーマと、インターフェースの言語を選びます。これらはページの描画や翻訳の対象言語には影響しません。
 
+## キャンバス
+
+**背景**で、ページの周りの色を Photoshop のカンバスカラーと同じように選びます。テーマの色の**テーマ**、**ブラック**、**ダークグレー**、**ミディアムグレー**、**ライトグレー**、または**カスタム**の色です。暗いページや明るいページの端が見分けられる色を選びます。**グリッド**では、ページの左上からの線の位置を決めます。線は**グリッド線の間隔（px）**ごと、変えなければ 100 ピクセルごとに引かれ、線と線の間は**分割数**、変えなければ 4 つに分けられて薄く描かれます。スナップは細かい線にも吸着します。グリッドの表示とスナップは**表示**メニューで切り替えます。[キャンバスを使う](/ja/guides/canvas)を参照してください。これらの設定はこのデバイスに保存され、`config.toml` には入りません。
+
+## キーボード
+
+ツールとコマンドのキーを、メニューと同じまとまりで一覧にし、名前やキーで検索できます。キーをクリックして別のキーを押すと変わります。ほかのコマンドが使っているキーは確認のうえ移され、**すべてリセット**で Photoshop のキーに戻ります。[キーボードショートカット](/ja/reference/shortcuts)を参照してください。キーはこのデバイスに保存され、`config.toml` には入りません。
+
 ## パイプライン
 
-工程ごとにモデルを選びます。検出エンジン、認識エンジン、インペイントエンジン、翻訳エンジンの 4 つです。検出エンジンにはテキスト、擬音、吹き出し、コマのしきい値があり、インペイントエンジンには生成系モデルが従うプロンプト、翻訳エンジンには**ビジョン**、**推論**、対象言語、**追加の指示**があります。処理セレクターでも翻訳のモデルと対象言語を設定できます。[画像処理モデル](/ja/models/vision)と[翻訳の設定](/ja/models/translation)を参照してください。
+工程ごとにモデルを選びます。検出エンジン、認識エンジン、インペイントエンジン、翻訳エンジンの 4 つです。検出エンジンには**擬音**、**書体判定**と、**詳細設定**の中の**マスクの膨張**、テキストと擬音のしきい値があり、インペイントエンジンには生成系モデルが従うプロンプト、翻訳エンジンには**ビジョン**、**推論**、対象言語、**追加の指示**があります。処理セレクターでも翻訳のモデルと対象言語を設定できます。[画像処理モデル](/ja/models/vision)と[翻訳の設定](/ja/models/translation)を参照してください。
 
 ## プロバイダー
 
@@ -19,7 +27,7 @@ description: '外観、モデル、プロバイダー、翻訳、フォント、
 
 ## レンダラー
 
-優先フォントを順に設定します。変更しない限り CCWildWords、次に Adobe 黑体 Std です。Koharu はフォントが指定されていないテキストと、フォントに字形がない場合にこれらを使い、最後にシステムのフォントへフォールバックします。個々のテキストレイヤーのタイポグラフィはそのまま保たれます。
+新しいプロジェクトが最初に使う書体を、文字体系別に設定します。近い書体は見出しの下にまとめて並びます（明朝系：明朝体、仿宋体、楷書体、教科書体など）。書体ごとにフォントと太さのメニューと斜体の切り替えがあり、メニューの最初の**既定**はアンチックのフォントを使います。変更しない限り、ラテン文字にはスキャンレーショングループのフォントガイドが文字の種類ごとに使うフォントが使われます。アンチックは CCWildWords、明朝体のナレーションは CCVictorySpeechLower、ゴシック体の叫びは CreativeBlock BB、丸ゴシック体のモノローグは Anime Ace 3 BB の斜体、手書きは Ashcan BB、筆書体は Ninjutsu BB、デザイン書体は Voice Activated BB、ポップ体は Komika Slick、古印体と装飾書体は ManEater BB です。これらのフォントにないキリル文字とギリシャ文字は CCWildWords の斜体か太字の斜体、中国語と日本語にはそれぞれの書体の同梱フォントが使われます。空欄の値はアンチックの値を使います。**既定に戻す**で、すべての用字系の書体が Koharu の既定に戻ります。その後はプロジェクトが独自の書体を持ち、**ファイル → 既定の書体を使用**でこれらをもう一度適用できます。テキスト自身のフォント、太さ、斜体はそれより優先されます。
 
 ## ギャラリー
 
@@ -45,26 +53,40 @@ context_window = 32768
 <ResponseField name='model' type='string' default='koharu-layout-highres'>
   検出モデル。
 </ResponseField>
-<ResponseField name='text, onomatopoeia, bubble, panel' type='number'>
-  各種類の検出を残す最低の信頼度で、0 から 1 の値です。書かなければモデル自身の値です。
+<ResponseField name='onomatopoeia' type='boolean' default={false}>
+  擬音にテキストブロックを作るかどうか。
+</ResponseField>
+<ResponseField name='style' type='boolean' default={false}>
+  YuzuMarker.FontDetection
+  で各テキストの書体を読み取り、訳文をその書体で写植するかどうか。オフなら、すべてのテキストがアンチックになります。
+</ResponseField>
+<ResponseField name='dilation' type='integer'>
+  各テキストのマスクを文字の外へ広げるピクセル数で、0 から 255 の値です。書かなければ 3 です。
+</ResponseField>
+<ResponseField name='thresholds' type='table'>
+  `text` と `onomatopoeia`。各種類の検出を残す最低の信頼度で、0 から 1 の値です。例:
+  `thresholds.text =
+  0.5`。書かなければモデル自身の値で、吹き出しとコマは常にモデル自身の値を使います。
 </ResponseField>
 
 ### `[pipeline.recognizer]`
 
 <ResponseField name='model' type='string' default='hayai-ocr'>
-  認識モデル。`hayai-ocr`、`manga-ocr-ar`、`baberu-ocr` のいずれかです。
+  認識モデル。`hayai-ocr`、`manga-ocr-ar`、`baberu-ocr`、`paddle-ocr-vl` のいずれかです。
 </ResponseField>
 
 ### `[pipeline.inpainter]`
 
 <ResponseField name='model' type='string' default='lama'>
-  ページと**削除**のストロークを処理するモデル。`lama`、`flux3-klein`、`qwen-image` のいずれかです。
+  ページと**削除**のストロークを処理するモデル。`lama`、`flux3-klein`、`qwen-image`、
+  `qwen-image-uncensored`、`ideogram-4.6` のいずれかです。
 </ResponseField>
 <ResponseField name='fill' type='string' default='flux3-klein'>
   **生成塗りつぶし**が最後に使ったモデルで、次回もこれを選びます。
 </ResponseField>
 <ResponseField name='prompt' type='string'>
-  実行が独自のプロンプトを持たないときに `flux3-klein` と `qwen-image`
+  実行が独自のプロンプトを持たないときに
+  `flux3-klein`、`qwen-image`、`qwen-image-uncensored`、`ideogram-4.6`
   へ送る指示。既定では、セリフ、擬音、手書きのメモを含むすべての文字を消し、吹き出しを空にして、それ以外はそのまま保つよう求めます。
 </ResponseField>
 
@@ -98,13 +120,15 @@ context_window = 32768
 </ResponseField>
 <ResponseField name='context_window' type='integer'>
   OpenAI 互換サーバーがモデルを動かしているコンテキスト長（トークン数）。llama.cpp の `--ctx-size`
-  など。[翻訳のしくみ](/ja/how-it-works/translation#会話が保持するもの)を参照してください。
+  など。書かなければ、サーバーのモデル一覧にある値です。[翻訳のしくみ](/ja/how-it-works/translation#履歴が保持するもの)を参照してください。
 </ResponseField>
 
 ### `[renderer]`
 
-<ResponseField name='font_families' type='string[]'>
-  優先フォントを順に並べたもの。既定は `["CCWildWords", "Adobe 黑体 Std"]` です。
+<ResponseField name='styles' type='table'>
+  新しいプロジェクトが最初に使う、書体ごと、文字体系ごとのフォント。`styles.<書体>.<文字体系>` に `family`、`weight`、`italic`
+  を書きます。例: `styles.rounded.Latn.italic = true`。書体は `antique`、`mincho`、`fangsong`、`kaisho`、`textbook`、`gothic`、`rounded`、`handwriting`、`brush`、`gyosho`、`gyokai`、`sosho`、`reisho`、`tensho`、`kointai`、`weibei`、`design`、`pop`、
+  `decorative`、文字体系は `Latn`、`Hans`、`Hant`、`Jpan` などの ISO 15924 コードです。1 つでも変更すると、表全体が書き込まれます。
 </ResponseField>
 
 ### `[agent]`

@@ -21,6 +21,7 @@ function desktop(open: () => string | null) {
           id: 'project',
           version: '1',
           pages: [],
+          meta: {},
           linked_zip: false,
           linked_folder: false,
         }

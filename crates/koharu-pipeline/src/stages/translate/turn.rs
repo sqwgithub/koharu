@@ -3,10 +3,10 @@
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use futures::future::join_all;
 use koharu_llm::{
-    Context, KOHARU, PromptError,
+    KOHARU, PromptError,
     rig::{
         completion::{
-            AssistantContent, Message, Usage,
+            Message, Usage,
             message::{DocumentSourceKind, Image, ImageMediaType, UserContent},
         },
         driver::DynModel,
@@ -18,7 +18,7 @@ use koharu_scene::{GlossaryEntry, GlossaryKind, LayerId};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Conversation, REVIEW_INSTRUCTION, TextAnswer, rules::Rules};
+use super::{Conversation, REVIEW_INSTRUCTION, TextAnswer, conversation::Exchange, rules::Rules};
 
 const PROTECTED_BATCH_LINES: usize = 4;
 const INDEPENDENT_HOSTED_WORKERS: usize = 4;
@@ -63,11 +63,10 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// The page's translations, recorded in `conversation` when its model uses
-    /// history. `None` when the run stopped first.
+    /// Translates this page using preceding project pages for context.
     pub(super) async fn take(
         self,
-        conversation: Option<&mut Conversation>,
+        conversation: Option<(&mut Conversation, &[Exchange])>,
         model: &DynModel<Completion>,
     ) -> Result<Option<Vec<TextAnswer>>> {
         let source_keys = keys(self.texts.len());
@@ -111,78 +110,42 @@ impl<'a> Turn<'a> {
             })
             .collect();
 
-        let Some(conversation) = conversation else {
-            return Ok(self
-                .independent(&batches, model, 1)
-                .await?
-                .map(|(texts, _)| texts));
+        let Some((conversation, history)) = conversation else {
+            return self.independent(&batches, model, 1).await;
         };
         if isolated {
             // Only the image-enabled route reaches this branch for Go DeepSeek.
             // Text-only runs use the multi-page batch protocol.
-            return Ok(self
+            return self
                 .independent(&batches, model, INDEPENDENT_HOSTED_WORKERS)
-                .await?
-                .map(|(translations, _)| translations));
+                .await;
         }
 
-        let (translations, messages, usage) = if protected {
-            // Batches on these pages have their own keys and literal positions.
-            // Keep previous pages' numbered answers out of these requests.
-            let workers = if model
-                .spec()
-                .is_some_and(|spec| spec.provider.vendor() != koharu_llm::KOHARU)
-            {
+        if protected {
+            // Fragment identifiers are local to each batch.
+            let workers = if model.spec().is_some_and(|s| s.provider.vendor() != KOHARU) {
                 2
             } else {
                 1
             };
-            let Some((translations, usage)) = self.independent(&batches, model, workers).await?
-            else {
-                return Ok(None);
-            };
-            let messages = vec![
-                Message::user(numbered(
-                    &source_keys,
-                    self.texts.iter().map(String::as_str),
-                )),
-                Message::assistant(numbered(
-                    &source_keys,
-                    translations.iter().map(|answer| answer.text.as_str()),
-                )),
-            ];
-            (translations, messages, usage)
-        } else {
-            let batch = &batches[0];
-            let next = Message::user(batch.input.clone());
-            tokio::select! {
-                () = conversation.context.fit(model, &next) => {},
-                () = self.cancel.cancelled() => return Ok(None),
-            }
-            let Some(mut asked) = self.ask(batch, model, &mut conversation.context).await? else {
-                return Ok(None);
-            };
-            // A small model can echo the previous page without reading the new input.
-            if self.echoes(&asked.0, conversation.last.as_ref()) {
-                tracing::info!(
-                    "the answer echoed the page before's; asking again without the history"
-                );
-                let Some(again) = self.ask(batch, model, &mut Context::default()).await? else {
-                    return Ok(None);
-                };
-                asked = again;
-            }
-            let (translations, messages, usage) = asked;
-            (translations, remembered(messages), usage)
+            return self.independent(&batches, model, workers).await;
+        }
+        let batch = &batches[0];
+        let asked = rig_memory::estimate_tokens(&[
+            Message::user(batch.system.clone()),
+            Message::user(batch.input.clone()),
+        ]);
+        let window = conversation.window(history, asked, model);
+        let Some((mut translations, sent, usage)) = self.ask(batch, model, window).await? else {
+            return Ok(None);
         };
-        conversation.context.record([(messages, usage)]);
-        conversation.last = Some((
-            self.texts.to_vec(),
-            translations
-                .iter()
-                .map(|answer| answer.text.clone())
-                .collect(),
-        ));
+        if self.echoes(&translations, window.last()) {
+            let Some((again, _, _)) = self.ask(batch, model, &[]).await? else {
+                return Ok(None);
+            };
+            translations = again;
+        }
+        conversation.record(window, sent, asked, &usage);
         Ok(Some(translations))
     }
 
@@ -191,39 +154,33 @@ impl<'a> Turn<'a> {
         batches: &[Batch<'_>],
         model: &DynModel<Completion>,
         workers: usize,
-    ) -> Result<Option<(Vec<TextAnswer>, Usage)>> {
+    ) -> Result<Option<Vec<TextAnswer>>> {
         let mut translations = Vec::with_capacity(self.texts.len());
-        let mut usage = Usage::default();
+
         for wave in batches.chunks(workers) {
             let mut requests = Vec::with_capacity(wave.len());
             for batch in wave {
-                requests.push(async move { self.ask(batch, model, &mut Context::default()).await });
+                requests.push(async move { self.ask(batch, model, &[]).await });
             }
             for result in join_all(requests).await {
-                let Some((lines, _, used)) = result? else {
+                let Some((lines, _, _)) = result? else {
                     return Ok(None);
                 };
                 translations.extend(lines);
-                usage += used;
             }
         }
-        Ok(Some((translations, usage)))
+        Ok(Some(translations))
     }
 
-    /// The page asked after `history`: its translations, the turn's
-    /// messages, and their usage; `None` when the run stopped first.
-    async fn ask(
+    /// Returns the translations, the history sent and the provider's usage.
+    async fn ask<'h>(
         &self,
         batch: &Batch<'_>,
         model: &DynModel<Completion>,
-        context: &mut Context,
-    ) -> Result<Option<(Vec<TextAnswer>, Vec<Message>, Usage)>> {
+        mut history: &'h [Exchange],
+    ) -> Result<Option<(Vec<TextAnswer>, &'h [Exchange], Usage)>> {
         if batch.keys.is_empty() {
-            return Ok(Some((
-                batch.rules.restore(&[]),
-                Vec::new(),
-                Usage::default(),
-            )));
+            return Ok(Some((batch.rules.restore(&[]), &[], Usage::default())));
         }
         let mut content = Vec::new();
         if let Some(image) = self.image
@@ -244,7 +201,7 @@ impl<'a> Turn<'a> {
             batch.system, REVIEW_INSTRUCTION
         );
         let mut retry = false;
-        let mut alone = false;
+
         let mut warmer = None;
         let mut remedies_left: Option<std::slice::Iter<'_, Remedy>> = None;
         loop {
@@ -252,16 +209,22 @@ impl<'a> Turn<'a> {
             if let Some(limit) = self.translator.output_limit(model.spec()) {
                 builder = builder.max_tokens(u64::from(limit));
             }
-            let agent = builder.preamble(&system).build();
-            let mut request = agent.prompt(prompt.clone());
-            if !alone {
-                request = request.history(
-                    context
-                        .messages()
-                        .iter()
-                        .map(|message| Message::clone(message)),
+            // PLaMo reads the template target. Hosted providers reject this parameter.
+            if model
+                .spec()
+                .is_some_and(|spec| spec.provider.vendor() == KOHARU)
+            {
+                builder = builder.additional_params(
+                    json!({"target_lang":super::target_lang(&self.translator.target)}),
                 );
             }
+            let agent = builder.preamble(&system).build();
+            let mut request = agent.prompt(prompt.clone());
+            request = request.history(
+                history
+                    .iter()
+                    .flat_map(|exchange| exchange.messages.iter().cloned()),
+            );
             if let Some(temperature) = warmer {
                 request = request.temperature(temperature);
             }
@@ -273,15 +236,15 @@ impl<'a> Turn<'a> {
                 Ok(response) => response,
                 Err(error) => {
                     let next = remedies_left
-                        .get_or_insert_with(|| remedies(&error, model, context).iter())
+                        .get_or_insert_with(|| remedies(&error, model, history).iter())
                         .next();
                     let Some(remedy) = next else {
                         return Err(failure(error));
                     };
                     tracing::info!(?remedy, "asking the page again");
                     match remedy {
-                        Remedy::Alone => alone = true,
-                        Remedy::Halved => context.halve(),
+                        Remedy::Alone => history = &[],
+                        Remedy::Compacted => history = &history[history.len().div_ceil(2)..],
                         Remedy::Warmer(temperature) => warmer = Some(*temperature),
                     }
                     continue;
@@ -293,11 +256,7 @@ impl<'a> Turn<'a> {
                         .completion_calls
                         .first()
                         .map_or_else(Usage::default, |call| call.usage);
-                    return Ok(Some((
-                        batch.rules.restore(&fragments),
-                        response.messages,
-                        usage,
-                    )));
+                    return Ok(Some((batch.rules.restore(&fragments), history, usage)));
                 }
                 Err(error) if !retry => {
                     tracing::warn!(%error, "retrying page after invalid translation output");
@@ -313,12 +272,13 @@ impl<'a> Turn<'a> {
 
     /// Whether `translations` repeat the `last` page's, in order, for at least
     /// two texts and half of them, though the texts differ.
-    fn echoes(
-        &self,
-        translations: &[TextAnswer],
-        last: Option<&(Vec<String>, Vec<String>)>,
-    ) -> bool {
-        let Some((texts, answers)) = last else {
+    fn echoes(&self, translations: &[TextAnswer], last: Option<&Exchange>) -> bool {
+        let Some(Exchange {
+            texts,
+            translations: answers,
+            ..
+        }) = last
+        else {
             return false;
         };
         let same = translations
@@ -361,8 +321,8 @@ impl Refusal {
 enum Remedy {
     /// Without the history.
     Alone,
-    /// With the newer half of the history.
-    Halved,
+    /// With the history compacted to fit the model.
+    Compacted,
     /// At a temperature above the model's own.
     Warmer(f64),
 }
@@ -371,7 +331,7 @@ enum Remedy {
 fn remedies(
     error: &PromptError,
     model: &DynModel<Completion>,
-    context: &Context,
+    history: &[Exchange],
 ) -> &'static [Remedy] {
     let spec = model.spec();
     match Refusal::of(error) {
@@ -381,13 +341,13 @@ fn remedies(
         Some(Refusal::CutOff) if spec.is_some_and(|it| it.provider.vendor() == KOHARU) => {
             &[Remedy::Warmer(0.4), Remedy::Warmer(0.8)]
         }
-        _ if context.messages().is_empty() => &[],
+        _ if history.is_empty() => &[],
         // The history may be what's blocked.
         Some(Refusal::Blocked) => &[Remedy::Alone],
-        Some(Refusal::TooLong) => &[Remedy::Halved],
+        Some(Refusal::TooLong) => &[Remedy::Compacted],
         // A model that doesn't say its window cuts an answer off at its end.
         Some(Refusal::CutOff) if spec.is_none_or(|it| it.input_limit().is_none()) => {
-            &[Remedy::Halved]
+            &[Remedy::Alone]
         }
         _ => &[],
     }
@@ -406,34 +366,9 @@ fn failure(error: PromptError) -> anyhow::Error {
     }
 }
 
-/// A turn's messages as the conversation keeps them: the page's texts and
-/// the answer. The image, the reasoning, and an answer that had to be asked for
-/// again served this turn alone; kept, every later turn would send them again,
-/// and they'd fill the context.
-fn remembered(mut messages: Vec<Message>) -> Vec<Message> {
-    let answer = messages.pop();
-    messages.truncate(1);
-    messages
-        .into_iter()
-        .chain(answer)
-        .map(|message| match message {
-            Message::User { mut content } => {
-                content.retain(|part| !matches!(part, UserContent::Image(_)));
-                Message::User { content }
-            }
-            Message::Assistant(mut turn) => {
-                turn.content
-                    .retain(|part| !matches!(part, AssistantContent::Reasoning(_)));
-                Message::Assistant(turn)
-            }
-            message => message,
-        })
-        .collect()
-}
-
 /// A key for each of `count` texts, numbered from 1 and padded to one width,
 /// so they sort in reading order wherever an object's keys are sorted.
-fn keys(count: usize) -> Vec<String> {
+pub(super) fn keys(count: usize) -> Vec<String> {
     let width = count.to_string().len();
     (1..=count)
         .map(|number| format!("{number:0width$}"))
@@ -441,7 +376,7 @@ fn keys(count: usize) -> Vec<String> {
 }
 
 /// The page as a JSON object of `keys` to `texts`, a text a line, in order.
-fn numbered<'t>(keys: &[String], texts: impl Iterator<Item = &'t str>) -> String {
+pub(super) fn numbered<'t>(keys: &[String], texts: impl Iterator<Item = &'t str>) -> String {
     let lines = keys
         .iter()
         .zip(texts)
@@ -512,7 +447,7 @@ fn answers(answer: &str, keys: &[String]) -> Result<Vec<TextAnswer>> {
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
-    use koharu_llm::rig::completion::{AssistantMessage, FinishReason};
+    use koharu_llm::rig::completion::FinishReason;
     use rig_core::{
         catalog::ModelSpec,
         providers::registry::ProviderId,
@@ -541,7 +476,7 @@ mod tests {
             &translator,
             &cancel,
         )
-        .take(Some(&mut Conversation::new()), &mock.clone().erase())
+        .take(Some((&mut Conversation::new(), &[])), &mock.clone().erase())
         .await?
         .context("a translation")?;
         assert_eq!(answer[0].text, "Argh!");
@@ -549,33 +484,6 @@ mod tests {
         let temperatures: Vec<_> = requests.iter().map(|asked| asked.temperature).collect();
         assert_eq!(temperatures, [None, Some(0.4)]);
         Ok(())
-    }
-
-    #[test]
-    fn the_conversation_keeps_no_image_reasoning_or_refused_answer() {
-        let image = UserContent::Image(Image {
-            data: DocumentSourceKind::Base64("AAAA".to_owned()),
-            media_type: Some(ImageMediaType::JPEG),
-            detail: None,
-            native: None,
-        });
-        let answer = AssistantMessage::new(vec![
-            AssistantContent::reasoning("Sensei is the reader."),
-            AssistantContent::text("{\"01\": \"Hi\"}"),
-        ]);
-        let kept = remembered(vec![
-            Message::from(vec![image, UserContent::text("{\"01\": \"やあ\"}")]),
-            Message::assistant("{}"),
-            Message::user("Answer again."),
-            Message::Assistant(answer),
-        ]);
-        assert_eq!(
-            kept,
-            [
-                Message::user("{\"01\": \"やあ\"}"),
-                Message::assistant("{\"01\": \"Hi\"}"),
-            ]
-        );
     }
 
     #[test]

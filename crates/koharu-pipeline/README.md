@@ -23,7 +23,7 @@ only.
 |---|---|---|
 | the project, or some pages | any of detect, recognize, inpaint, and translate | one click; detection again with new thresholds |
 | some blocks | recognize, inpaint, and translate | reading a block you drew; translating again after fixing a line |
-| a painted area | inpaint, with an optional prompt, onto a raster or a clean-up it names, or a new raster | the remove brush, as Photoshop's Content-Aware Fill [Photoshop Content-Aware Fill] and Generative Fill [Photoshop Generative Fill] fill a selection |
+| a painted area | inpaint, with an optional prompt, onto a new raster, a raster or a clean-up it names, or the layers that show there, under the lettering | the remove brush, as Photoshop's Content-Aware Fill [Photoshop Content-Aware Fill] and Generative Fill [Photoshop Generative Fill] fill a selection |
 
 - **A run starts fresh.** It runs every stage it's given on everything it
   names, replacing what's there. To go on with an unfinished chapter, run the
@@ -52,7 +52,7 @@ more. Only a stage knows its models.
 
 | Stage | Default model | Reads | Writes |
 |---|---|---|---|
-| detect | Koharu Layout HighRes | the scan | panels, balloons with outlines, and blocks in reading order, in place of the ones there; each block's source frame, tilt, direction, and mask |
+| detect | Koharu Layout HighRes, and YuzuMarker.FontDetection with `detector.style` | the scan | panels, balloons with outlines, and blocks in reading order, in place of the ones there and over the page's bottom raster, where repairs to the scan lie; each block's source frame, tilt, direction, and mask, and with `detector.style`, the kind of face its text is lettered in |
 | recognize | Manga OCR AR | the scan inside each block's source frame, with other blocks' glyphs blanked | the source's wording and its language |
 | inpaint | LaMa | the scan, each block's mask, its balloon, and its panel; for an area, the page as drawn without its lettering | the block's clean-up under its mask; for an area, that part of the raster or the clean-up it names, whose mask opens there, or a new raster limited to it by a layer mask |
 | translate | Index-Translate 9B | the page's sources in reading order, and with vision the scan | each block's translation: wording, language, and placement |
@@ -69,14 +69,77 @@ text boxes. When a large lettering crosses a balloon, its original crop also
 lets the detector separate smaller dialogue from the effect. Recovered text
 uses the same confidence settings, glyph masks, reading order and OCR as the
 first pass.
+With `detector.style`, detection also reads each text's and sound effect's
+face: how likely each
+kernel of CJK font is,
+such as antique, gothic, rounded, or mincho, the probabilities of
+YuzuMarker.FontDetection's 6,150 fonts summed by the kernel table published
+beside its weights, and its glyph stroke over its size, both in its own
+namespace. On 318 crops of Manga109 the port's kernels came within 0.001 of
+PyTorch's in BF16, median, and the likeliest agreed on 314. It reads each
+lettering in five crops, its box with 0, 3, 7, 12, and 20% more on each side,
+and keeps their mean: YuzuMarker trains on 7%, and its reading moves with the
+margin. On Manga109, moving one crop's 7% to 3% or 12% changed the style
+placed for 8% of balloon texts, 17% of free texts, and 18% of sound effects,
+and the mean of five for 1%, 4%, and 2%.
 
 There's no typesetting stage. Placement puts a translation in its room in its
 balloon, or in its source's frame when it's free or a sound effect, and fits it
-`best`, so resizing a balloon reflows the text.
+`best`, so resizing a balloon reflows the text. A balloon text's room reaches
+half the page's size past the lines splitting the balloon among its texts,
+which aren't drawn, so within a three-quarter margin its letters keep a quarter
+of their size off them: a short text whose share narrowed away from the
+balloon's side fitted only at its wide end. It gives the translation its
+source's kernel, as Japanese editors letter each kind of line in its own kind
+of face [Manga font kinds], whose style Settings or the project sets, and
+nothing else of its font:
+
+- A balloon is a box when four-fifths or more of its outline, simplified to
+  within a fiftieth of its diagonal, runs within 10° of horizontal or
+  vertical. Narration and monologue sit in boxes, one or two run together,
+  often in a face of their own, where speech balloons curve and a shout's
+  spikes run diagonal. In chapter 119 of Tensei Goblin, 22 of the 28 balloon
+  texts read as mincho, its narration, sat in boxes, against 1 of the 36 read
+  as antique and none of the 10 gothic shouts.
+- A source's reading is first multiplied by the square root of the mean of
+  the project's other readings of its kind: texts in speech balloons, texts
+  in boxes, texts outside both, or sound effects. A reading the crop swings
+  then doesn't stand alone.
+- A text or a sound effect takes the likeliest kernel of its likeliest group,
+  the scene's, when that group's kernels sum to 0.6 or more, as detection
+  splits a face among the kernels of its look; else, or with none read,
+  antique.
+- A text in a speech balloon that this places as antique or mincho takes the
+  project's dialogue face of the two instead, as a book keeps one face from
+  balloon to balloon. The font network knows 21 antique fonts against 1,189
+  mincho ones and reads antique's kana as mincho, so one book's dialogue would
+  otherwise change face from line to line: in Dorohedoro's first volume, 117
+  of 150 pages mixed the two in their balloons. The face is mincho when five
+  or more of the dialogue's kanji-heavy texts, those whose Han is 40% or more
+  of their Han and kana, read as the mincho kernels at 0.7 on average.
+  Antique sets its kanji in gothic, so on Manga109 the books in mincho read
+  0.92 and 1.00 and those in antique 0.26 at most; otherwise it's antique. A
+  text placed in any other face, such as a gothic shout or a rounded thought,
+  and a box's or a free text, keeps its own.
+- The mincho group takes 0.995: antique kana with gothic kanji, the commonest
+  dialogue face, often reads as it past 0.9, as the font network knows few
+  antique fonts. On Manga109 that letters 87 of 91 mincho texts as mincho and
+  27 of 48 antique ones, where 0.9 lettered all of both. Kana alone can't tell
+  mincho, fangsong, kaisho, or textbook from antique, so a source with no Han
+  character counts them as antique.
+- A source whose stroke is 1.3 times the median of the dialogue's or more is
+  set at weight 700, as a shout's heavy face is. The dialogue is the texts in
+  speech balloons read as antique or mincho, or every text outside them when
+  none is in one:
+  the project's, not a page's, as a page of mostly monologue would weigh
+  rounded gothic as its dialogue.
 
 - **Size.** A letterer keeps one size for a page's dialogue [Manga balloon
   basics]. A page's is the median of the largest its texts' rooms hold in whole
-  words, measured with the renderer, whatever its sources' own. A text that
+  words, measured with the renderer, whatever its sources' own: its texts in
+  balloons, or every text when none is in one, as a running head's or a title's
+  widened frame holds far more than a balloon: two had set a page's one
+  balloon text past it at nearly three times its source's size. A text that
   would draw smaller is brought up to it as far as its room allows, and one that
   fits larger stays so: small text can't be read, and a large line in a large
   balloon is a shout. One whose lines would span under half its room across
@@ -90,8 +153,10 @@ balloon, or in its source's frame when it's free or a sound effect, and fits it
   0.59 or more. A run on some blocks measures the page's other translations
   too.
 - **Margin.** A balloon's text has a letter's width of air [Comicraft glossary].
-  One under the page's size has as much of it as holds that size, down to half:
-  half holds it 15 to 17% larger, where a line height of 1 rather than 1.2 gives
+  One under the page's size has as much of it as holds that size, down to three
+  quarters, and one its balloon holds at only about the page's size narrows it
+  the same way until it draws 15% larger: half held text 15 to 17% larger but
+  set letters against the border, where a line height of 1 rather than 1.2 gives
   2%.
 - **Free text.** A vertical source's column holds a word or two of a horizontal
   translation, so its frame widens until it holds the page's size, or a sound
@@ -138,7 +203,7 @@ balloon, or in its source's frame when it's free or a sound effect, and fits it
 
 ## 3. Inpainting
 
-A block's mask reaches 3 pixels past its glyphs, or slivers of letter outlines
+A block's mask reaches 3 pixels past its glyphs by default, or slivers of letter outlines
 stay outside it, but never into another lettering's box, where its clean-up
 would cover the neighbour's translation. A glyph two masks take in is the one's
 whose box is nearer it, and the smaller box's inside both, or it would be in
@@ -169,12 +234,14 @@ the mask, is left to the model.
 
 The model redraws in windows at the page's own scale, each lettering with 256
 pixels of context around it, merged with the windows it overlaps while the
-merge stays within a megapixel. A window never spans two panels.
+merge stays within a megapixel. A window never spans two panels. An edit model
+draws a window past a megapixel, around one large lettering or area, at a
+megapixel, and its redraw is scaled back.
 
 | Inpainter | Redraws | Takes a prompt | Keeps |
 |---|---|---|---|
 | LaMa | the mask | no | the mask's pixels |
-| FLUX.3 Klein, Qwen-Image 2.1 Turbo | the whole window, edited with the window as its reference, the way both models' makers publish editing, since neither ships inpainting [FLUX.3 Klein] [Qwen-Image 2.1] | yes: an area's own, or else the settings' | the window, its colours matched to the original's away from the mask: a block the part within 256 pixels of its lettering, an area all of it |
+| FLUX.3 Klein, Qwen-Image 2.1 Turbo and Uncensored, Ideogram 4.6 dev | the whole window, edited with the window as its reference, the way the models' makers publish editing, since none ships inpainting [FLUX.3 Klein] [Qwen-Image 2.1] [Ideogram 4.6] | yes: an area's own, or else the settings' | the window, its colours matched to the original's away from the mask: a block the part within 256 pixels of its lettering, an area all of it |
 
 What a model keeps shows through the mask, as Photoshop keeps a Generative
 Fill result whole on its layer, under a layer mask the user can paint to show
@@ -182,13 +249,16 @@ more of it [Photoshop combine variations].
 
 ## 4. Translation
 
-Translation is one conversation per open project, a turn per page in page
-order, and translating blocks is a turn of the same conversation. Changing the
-model, the target, or the instructions starts a new one.
+Translation is a turn per page in page order, and translating blocks is a turn
+of their page. Each turn goes after a history of the project's earlier pages as
+they are now: each page's texts that have a translation into the target, typed
+or the model's, and those translations as its answer. A name the user fixes is
+what the model reads from the next page on, and reopening the project, or
+changing the model or the instructions, loses nothing.
 
 - **A page** is its unlocked texts as a JSON object keyed by reading order, and
-  the answer must keep the keys. One still without an answer after it's asked
-  again, or with a blank translation, fails and never enters the history.
+  the answer must keep the keys and leave no text blank. One still without such
+  an answer after it's asked again fails.
 - **A page that got no answer** is asked again by why:
 
   | Why | Asked again |
@@ -197,7 +267,8 @@ model, the target, or the instructions starts a new one.
   | its answer copies the page before's for different texts | once, without the history it copied |
   | its provider blocked it, or its answer, for its content | once, without the history, which may be what's blocked |
   | it doesn't fit the model's window, or a model that doesn't say its window cut its answer off | once, with the older half of the history dropped |
-  | a local model's answer was cut off, as one that repeats itself is | twice, at 0.4 and 0.8, as Whisper falls back [Whisper]: greedy, it would come out the same |
+  | its answer leaves a text blank, as when a sentence split over balloons ends sooner in the target | once as it was, or a local model as below |
+  | a local model's answer was cut off, as one that repeats itself is, or leaves a text blank | twice, at 0.4 and 0.8, as Whisper falls back [Whisper]: greedy, it would come out the same |
 - **A text given back unchanged**, such as a copyright line, keeps its own
   lettering: its clean-up is hidden and it gets no translation.
 - **Vision** shows the model the scan, 1,280 pixels on its longer side, ahead
@@ -206,16 +277,18 @@ model, the target, or the instructions starts a new one.
   at the model's own level unless set, or off. On 16 pages with Index-Translate
   9B, neither read better and both cost time, so vision is off and reasoning the
   model's own unless set.
-- **The history** keeps each page's texts and answer, not its image or the
-  model's reasoning, so it grows as it does without them, and a local model
-  reuses it from turn to turn.
+- **The history** holds each page's texts and translations, not its image or
+  the model's reasoning, and starts where it started for the page before, so a
+  local model reuses what it read.
 - **The system prompt** is Index-Translate's structured-data template
   [Index-Translate] in English, fixed, naming the target by its plain English
   name from CLDR [CLDR]. It keeps the JSON the answer is parsed by, which a
   user's edit could otherwise drop. The user's instructions, in any language
   and form, follow it as written.
-- **A full conversation** is recycled: a general model summarizes older pages,
-  and a translation model, which can't, drops them.
+- **A full history** starts again from as many of the newest pages as a
+  compaction keeps, and it does so for the first page translated after the
+  project opens. Its tokens are counted by how the provider counted the last
+  request against rig's estimate, which undercounts Japanese and Chinese.
 
 ## 5. Running
 
@@ -231,6 +304,7 @@ model, the target, or the instructions starts a new one.
   plus the largest working set, and running out never depends on timing. A
   local language model decodes on its own thread beside it, taking turns on the
   GPU with stable-diffusion.cpp's models on CUDA, and with every model on ROCm.
+  So does PaddleOCR-VL, which llama.cpp runs too.
 - **Pages in flight.** Up to three: one reading its input, one on the model,
   and one writing its result.
 - **Order.** A run is a graph of its pages' stages: detection before a page's
@@ -238,7 +312,8 @@ model, the target, or the instructions starts a new one.
   before the next page's. Runs on blocks or an area go first, then runs on
   pages in the order they came, so an interactive run goes ahead at its next
   model call. Recognition takes up to eight pages waiting for the same model at
-  once.
+  once; PaddleOCR-VL, which takes longest, reads them one by one and writes each
+  as it's read.
 - **Failure.** A page the translation model blocks, can't fit, or answers with
   nothing it can take, fails alone: it's named with the reason, and the run goes
   on. Any other
@@ -248,15 +323,19 @@ model, the target, or the instructions starts a new one.
 
 ## 6. Settings
 
-The section fails to parse when a threshold isn't between 0 and 1 or the target
-is a language CLDR doesn't name in English.
+The section fails to parse when a threshold isn't between 0 and 1, the dilation
+isn't a whole number of pixels up to 255, or the target is a language CLDR
+doesn't name in English.
 
 | Key | Default |
 |---|---|
 | `detector.model` | `koharu-layout-highres` |
-| `detector.text`, `onomatopoeia`, `bubble`, `panel` | the model's own thresholds |
-| `recognizer.model` | `hayai-ocr`, or `manga-ocr-ar` or `baberu-ocr` |
-| `inpainter.model` | `lama`, or `flux3-klein` or `qwen-image` |
+| `detector.onomatopoeia` | `false`, which keeps none, as a threshold of 1 does, since the model keeps only scores above it |
+| `detector.style` | `false`, which loads no font model and letters every text in antique |
+| `detector.dilation` | 3 pixels |
+| `detector.thresholds.text`, `onomatopoeia` | the model's own; balloons and panels always take the model's |
+| `recognizer.model` | `hayai-ocr`, or `manga-ocr-ar`, `baberu-ocr` or `paddle-ocr-vl` |
+| `inpainter.model` | `lama`, or `flux3-klein`, `qwen-image`, `qwen-image-uncensored` or `ideogram-4.6` |
 | `inpainter.fill` | `flux3-klein`, or another inpainter, the one Generative Fill's bar picks and keeps, as Photoshop's Generative Fill keeps its own model [Photoshop Generative Fill] |
 | `inpainter.prompt` | asks the model to remove all text and keep everything else, for a run that brings none |
 | `translator.model` | `koharu/index-translate-9b` |
@@ -266,7 +345,9 @@ is a language CLDR doesn't name in English.
 | `translator.reasoning` | the model's own, or `off` or an effort level, one word |
 
 Manga OCR AR is CC BY-NC-SA 4.0, so a user who picks it is held to
-non-commercial use. Telea's port keeps OpenCV's BSD-style license, so this
+non-commercial use. Ideogram 4.6 dev is under Ideogram's Non-Commercial Model
+Agreement, which allows commercial use only below 1 million US dollars in
+annual revenue. Telea's port keeps OpenCV's BSD-style license, so this
 crate's license is `MIT OR Apache-2.0 AND BSD-3-Clause`.
 
 ## Sources
@@ -275,21 +356,23 @@ Read in November 2026.
 
 - Adobe: [Photoshop Content-Aware Fill], [Photoshop Generative Fill],
   [Photoshop combine variations]
-- Editing models: [FLUX.3 Klein], [Qwen-Image 2.1]
+- Editing models: [FLUX.3 Klein], [Qwen-Image 2.1], [Ideogram 4.6]
 - [ComfyUI routes], [Ollama keep_alive], [OpenCV inpaint], [CLDR], [Index-Translate], [JLREQ], [Whisper]
-- Lettering: [Manga balloon basics], [Comicraft glossary]
+- Lettering: [Manga balloon basics], [Comicraft glossary], [Manga font kinds]
 
 [Photoshop Content-Aware Fill]: https://helpx.adobe.com/photoshop/desktop/repair-retouch/remove-objects-fill-space/adjust-content-aware-fill-settings.html
 [Photoshop Generative Fill]: https://helpx.adobe.com/photoshop/desktop/create-open-import-images/create-images/edit-images-with-generative-fill.html
 [Photoshop combine variations]: https://www.adobe.com/learn/photoshop/web/combine-variations-generative-fill
 [FLUX.3 Klein]: https://docs.comfy.org/tutorials/flux/flux-3-klein
 [Qwen-Image 2.1]: https://github.com/QwenLM/Qwen-Image-2.1
+[Ideogram 4.6]: https://github.com/ideogram-oss/ideogram4.6/tree/8d4685de27e2ba222dee8c757842c923f4cbb67d
 [ComfyUI routes]: https://docs.comfy.org/development/comfyui-server/comms_routes
 [Ollama keep_alive]: https://docs.ollama.com/faq
 [OpenCV inpaint]: https://github.com/opencv/opencv/blob/fe38fc608f6acb8b68953438a62305d8318f4fcd/modules/photo/src/inpaint.cpp
 [CLDR]: https://cldr.unicode.org/
 [Index-Translate]: https://huggingface.co/IndexTeam/Index-Translate-9B
 [Manga balloon basics]: https://www.linkedin.com/pulse/manga-lettering-balloon-basics-phil-christie
+[Manga font kinds]: https://manga.jp.net/knowhow/150924font/
 [Comicraft glossary]: https://balloontales.com/?p=418
 [JLREQ]: https://www.w3.org/TR/jlreq/
 [Whisper]: https://github.com/openai/whisper/blob/86098128c0b4f24f0e2aa2994de830614b474227/whisper/transcribe.py#L184-L224

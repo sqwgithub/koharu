@@ -14,7 +14,7 @@ use rig_core::{
     effect::Answered,
     error::{ErrorKind, ErrorReport, ProviderError},
     operation::Completion,
-    providers::{chatgpt, deepseek, minimax, openrouter},
+    providers::{chatgpt, copilot, deepseek, huggingface, minimax, moonshot, openrouter, together},
     structured_output::json_in_text,
 };
 use serde::de::IgnoredAny;
@@ -184,15 +184,20 @@ impl AgentHook for Whole {
     }
 }
 
-/// This stays per vendor because rig's catalog says DeepSeek's models keep to
-/// a schema, while its DeepSeek dialect drops the schema. An OpenAI-compatible
-/// server may not take a schema at all.
+/// This stays per vendor because rig's catalog says a model keeps to a schema
+/// even where its vendor's dialect drops the schema: DeepSeek's, Moonshot's,
+/// Together's and Hugging Face's. Copilot relays to vendors that may not all
+/// take one, and an OpenAI-compatible server may take none.
 fn output_mode(vendor: &str, structured_output: bool) -> OutputMode {
     match vendor {
         chatgpt::PROVIDER_NAME
+        | copilot::PROVIDER_NAME
         | deepseek::PROVIDER_NAME
+        | huggingface::PROVIDER_NAME
         | minimax::PROVIDER_NAME
-        | openai_compatible::PROVIDER_NAME => OutputMode::Prompted,
+        | moonshot::PROVIDER_NAME
+        | openai_compatible::PROVIDER_NAME
+        | together::PROVIDER_NAME => OutputMode::Prompted,
         OPENCODE_GO if !structured_output => OutputMode::Prompted,
         _ => OutputMode::Native,
     }

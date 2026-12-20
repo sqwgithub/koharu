@@ -7,12 +7,13 @@ mod hosted;
 mod local;
 mod model;
 pub mod reasoning;
+mod reply;
 
 use anyhow::{Context as _, Result};
 use rig_core::{catalog::ModelSpec, driver::DynModel, operation::Completion};
 
-pub use context::{Context, SummaryPrompts};
-pub use hosted::{Endpoint, Providers, SignInPrompt, VENDORS, sign_in, sign_out};
+pub use context::{Context, compaction};
+pub use hosted::{Endpoint, Providers, SignInPrompt, VENDORS, connected, sign_in, sign_out};
 pub use local::{Local, Quantization, Sampling, Size, local};
 pub use model::{answer, answers, complete, go_deepseek, go_deepseek_id};
 pub use rig_agent::{agent::AgentBuilder, completion::PromptError};
@@ -27,6 +28,9 @@ pub const KOHARU: &str = "koharu";
 /// `image` and `embedding`.
 pub const TRANSLATION: &str = "translation";
 
+/// The `details.kind` of a model trained only to read the text in an image.
+const OCR: &str = "ocr";
+
 /// The model `reference` names, `vendor/model` as rig's `ModelSpec::reference`
 /// writes it, its files fetched first for one of Koharu's own. One of those
 /// may name a quantization after a colon, as Ollama's tags do
@@ -38,7 +42,7 @@ pub async fn connect(reference: &str, size: Size) -> Result<DynModel<Completion>
         .with_context(|| format!("`{reference}` names no model: expected `vendor/model`"))?;
     match vendor {
         KOHARU => local::connect(id, size).await,
-        _ => hosted::connect(vendor, id),
+        _ => hosted::connect(vendor, id).await,
     }
 }
 

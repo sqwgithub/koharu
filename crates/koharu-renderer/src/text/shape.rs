@@ -6,9 +6,11 @@ use std::ops::Range;
 use anyhow::{Context, Result};
 use harfrust::{Buffer, Direction, Feature, ShapeOptions, ShaperFont, Tag};
 use icu_properties::props::Script as IcuScript;
+use icu_segmenter::GraphemeClusterSegmenter;
 use unicode_bidi::{BidiInfo, Level, ParagraphInfo};
 
 use super::{
+    emphasis::{self, ShapedMark},
     itemize::{Orientation, Run, itemize},
     ruby::{self, ShapedRuby},
     style::Styled,
@@ -42,6 +44,8 @@ pub(super) struct ShapedText<'a> {
     pub hyphens: Vec<Option<Run>>,
     /// Its ruby, in text order.
     pub ruby: Vec<ShapedRuby<'a>>,
+    /// Its emphasis marks, as `Styled::marks` has them.
+    pub marks: Vec<ShapedMark<'a>>,
     /// Characters no font of their span has, in code point order.
     pub uncovered: Vec<char>,
 }
@@ -57,6 +61,10 @@ impl<'a> ShapedText<'a> {
         for run in &mut runs {
             let shaped = shape_run(styled, &mut buffer, run, run.range.clone())?;
             run.glyphs = glyphs.len()..glyphs.len() + shaped.len();
+            if run.orientation == Orientation::TateChuYoko {
+                let width: f32 = shaped.iter().map(|glyph| glyph.advance).sum();
+                run.squeeze = (styled.spans[run.span].size / width).min(1.0);
+            }
             glyphs.extend(shaped);
         }
         // Each span's hyphen, shaped in the first of its fonts that has one.
@@ -79,8 +87,9 @@ impl<'a> ShapedText<'a> {
                 orientation: Orientation::Upright,
                 glyphs: 0..0,
                 space: (0.0, 0.0),
+                squeeze: 1.0,
             };
-            let shaped = shape_text(styled, &mut buffer, "-", &run, |_| 0)?;
+            let shaped = shape_text(styled, &mut buffer, "-", &run, None, |_| 0)?;
             run.glyphs = glyphs.len()..glyphs.len() + shaped.len();
             glyphs.extend(shaped);
             hyphens.push(Some(run));
@@ -92,9 +101,11 @@ impl<'a> ShapedText<'a> {
             glyphs,
             hyphens,
             ruby: Vec::new(),
+            marks: Vec::new(),
             uncovered,
         };
         shaped.ruby = ruby::shape(&mut shaped)?;
+        shaped.marks = emphasis::shape(&shaped)?;
         Ok(shaped)
     }
 
@@ -153,18 +164,38 @@ pub(super) fn shape_run(
         ),
         false => (source.to_owned(), (0..source.len()).collect()),
     };
-    shape_text(styled, buffer, &text, run, |cluster| {
-        range.start + clusters.get(cluster).copied().unwrap_or(0)
+    let cluster = |cluster| range.start + clusters.get(cluster).copied().unwrap_or(0);
+    let glyphs = shape_text(styled, buffer, &text, run, None, cluster)?;
+    // A tate-chu-yoko cell wider than an em takes its font's half-, third-, or
+    // quarter-width forms for two, three, or four characters where they
+    // narrow it, as CSS fits combined text into an em; `ShapedText` squeezes
+    // what's still too wide.
+    let width = |glyphs: &[Glyph]| glyphs.iter().map(|glyph| glyph.advance).sum::<f32>();
+    if run.orientation != Orientation::TateChuYoko || width(&glyphs) <= styled.spans[run.span].size
+    {
+        return Ok(glyphs);
+    }
+    let tag = match GraphemeClusterSegmenter::new().segment_str(&text).count() - 1 {
+        2 => b"hwid",
+        3 => b"twid",
+        4 => b"qwid",
+        _ => return Ok(glyphs),
+    };
+    let narrowed = shape_text(styled, buffer, &text, run, Some(Tag::new(tag)), cluster)?;
+    Ok(match width(&narrowed) < width(&glyphs) {
+        true => narrowed,
+        false => glyphs,
     })
 }
 
-/// `text` shaped as `run` says, each glyph's cluster mapped by `cluster` from
-/// a byte of `text` to one of the text.
+/// `text` shaped as `run` says, with the feature `width` on, each glyph's
+/// cluster mapped by `cluster` from a byte of `text` to one of the text.
 fn shape_text(
     styled: &Styled,
     buffer: &mut Buffer,
     text: &str,
     run: &Run,
+    width: Option<Tag>,
     cluster: impl Fn(usize) -> usize,
 ) -> Result<Vec<Glyph>> {
     // Sideways runs and tate-chu-yoko shape as horizontal text.
@@ -176,11 +207,16 @@ fn shape_text(
     } else {
         Direction::LeftToRight
     };
-    let features = [
-        Feature::new(Tag::new(b"vert"), 1, ..),
-        Feature::new(Tag::new(b"vrt2"), 1, ..),
-    ];
-    let features: &[Feature] = if vertical { &features } else { &[] };
+    // `vert` alone, as CSS sets upright text: `vrt2` also swaps proportional
+    // Latin for glyphs its font has already turned, which stood upright Latin
+    // sideways, and runs are turned here, by Unicode's orientations.
+    let columns = [Feature::new(Tag::new(b"vert"), 1, ..)];
+    let narrow = width.map(|width| [Feature::new(width, 1, ..)]);
+    let features: &[Feature] = match (vertical, &narrow) {
+        (true, _) => &columns,
+        (false, Some(narrow)) => narrow,
+        (false, None) => &[],
+    };
     let span = &styled.spans[run.span];
     let font = &span.fonts[run.font];
     buffer.clear();
@@ -240,6 +276,16 @@ fn shape_text(
             }
         }
     }
+    // Tracking spaces each character after it, as Photoshop's does, along
+    // a column as along a line; a tate-chu-yoko cell keeps its em.
+    let tracking = span.tracking * span.size / 1000.0;
+    if tracking != 0.0 && run.orientation != Orientation::TateChuYoko {
+        for glyphs in glyphs.chunk_by_mut(|a, b| a.cluster == b.cluster) {
+            if let Some(last) = glyphs.last_mut() {
+                last.advance += tracking;
+            }
+        }
+    }
     Ok(glyphs)
 }
 
@@ -289,6 +335,8 @@ mod tests {
                 size: 16.0,
                 fill: Color::BLACK,
                 stroke: None,
+                orientation: koharu_scene::Orientation::Mixed,
+                tracking: 0.0,
             }],
             vertical: false,
             upright_latin: false,
@@ -296,8 +344,10 @@ mod tests {
             line_height: 1.2,
             hyphenation: None,
             chinese: false,
+            vietnamese: false,
             frame: Frame::Point,
             ruby: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -314,6 +364,21 @@ mod tests {
             .find(|glyph| glyph.cluster == 4)
             .context("the mark is shaped")?;
         assert_ne!(mark.id, 0);
+        Ok(())
+    }
+
+    /// Tracking adds its thousandths of an em after each character.
+    #[test]
+    fn tracking_spaces_each_character_after_it() -> Result<()> {
+        let width = |styled: &Styled| -> Result<f32> {
+            let shaped = ShapedText::new(styled)?;
+            Ok(shaped.glyphs.iter().map(|glyph| glyph.advance).sum())
+        };
+        let plain = styled("Dogo");
+        let mut tracked = styled("Dogo");
+        tracked.spans[0].tracking = 250.0;
+        // Four characters, each a quarter of the 16-pixel em further on.
+        assert!((width(&tracked)? - width(&plain)? - 16.0).abs() < 1e-3);
         Ok(())
     }
 }

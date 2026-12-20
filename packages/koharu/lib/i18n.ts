@@ -13,6 +13,7 @@ import '@formatjs/intl-displaynames/locale-data/ko.js'
 import '@formatjs/intl-displaynames/locale-data/pt.js'
 import '@formatjs/intl-displaynames/locale-data/ru.js'
 import '@formatjs/intl-displaynames/locale-data/tr.js'
+import '@formatjs/intl-displaynames/locale-data/vi.js'
 import '@formatjs/intl-displaynames/locale-data/zh.js'
 import '@formatjs/intl-displaynames/locale-data/zh-Hant.js'
 import i18n, { type Resource } from 'i18next'
@@ -28,6 +29,7 @@ import koKR from '@/public/locales/ko-KR/translation.json'
 import ptBR from '@/public/locales/pt-BR/translation.json'
 import ruRU from '@/public/locales/ru-RU/translation.json'
 import trTR from '@/public/locales/tr-TR/translation.json'
+import vi from '@/public/locales/vi/translation.json'
 import wuu from '@/public/locales/wuu/translation.json'
 import zhCN from '@/public/locales/zh-CN/translation.json'
 import zhTW from '@/public/locales/zh-TW/translation.json'
@@ -42,6 +44,7 @@ export const resources = {
   'tr-TR': { translation: trTR },
   'ko-KR': { translation: koKR },
   'pt-BR': { translation: ptBR },
+  vi: { translation: vi },
   wuu: { translation: wuu },
   'fr-FR': { translation: frFR },
   ar: { translation: ar },
@@ -58,13 +61,27 @@ declare module 'i18next' {
 
 export const supportedLanguages = Object.keys(resources) as SupportedLanguage[]
 
-/** The CLDR locale whose names an interface language shows, where its own tag doesn't find it: Wu
- * has none, and Koharu writes it in simplified Chinese; Taiwan's is Traditional Chinese. */
-const cldrLocales: Partial<Record<string, string>> = { wuu: 'zh', 'zh-TW': 'zh-Hant' }
+/** The CLDR locale whose names and number formats an interface language shows, where its own tag
+ * doesn't find it: Wu has none, and Koharu writes it in simplified Chinese; Taiwan's is Traditional
+ * Chinese. */
+export const cldrLocales: Partial<Record<string, string>> = { wuu: 'zh', 'zh-TW': 'zh-Hant' }
 
 /** Language names in the interface language `display`, from CLDR. */
 export function displayNames(display: string) {
   return new Intl.DisplayNames([cldrLocales[display] ?? display], { type: 'language' })
+}
+
+/** Script names in the interface language `display`, from CLDR. The Han scripts go by Chinese's
+ * name in them, as Simplified Chinese, since CLDR's script names call them only Simplified and
+ * Traditional. */
+export function scriptNames(display: string) {
+  const locale = [cldrLocales[display] ?? display]
+  const scripts = new Intl.DisplayNames(locale, { type: 'script' })
+  const languages = new Intl.DisplayNames(locale, { type: 'language' })
+  return {
+    of: (code: string) =>
+      code === 'Hans' || code === 'Hant' ? languages.of(`zh-${code}`) : scripts.of(code),
+  }
 }
 
 /** The variant an interface language is named as, where a reader tells it from its kin; others are

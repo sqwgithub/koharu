@@ -56,7 +56,7 @@ pub async fn open_project_file(app: State<'_, Arc<App>>, window: Window<CefRunti
     let path = file.path().to_owned();
     let app = Arc::clone(&app);
     Ok(tokio::task::spawn_blocking(move || {
-        let session = Session::open(&path)?;
+        let session = app.library.load(&path)?;
         app.open(project_name(&path), session)
     })
     .await??)
@@ -94,7 +94,7 @@ pub async fn create_linked_project(
             "a Koharu project needs the .{EXTENSION} extension"
         );
         let images = linked_images(&source, &path, kind)?;
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, crate::library::preferred()?)?;
         let edit = Edit {
             label: "import".to_owned(),
             ops: images

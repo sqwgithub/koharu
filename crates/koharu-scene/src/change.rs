@@ -116,6 +116,11 @@ pub(crate) fn changed(before: &Project, after: &Project) -> (PageChanges, BTreeS
             (before.external_image(&hash) != after.external_image(&hash)).then_some(page.id)
         }));
     }
+    // A style in it sets the font of every text of its kernel, so every page
+    // draws anew.
+    if before.meta != after.meta {
+        changed.extend(after.pages.keys().copied());
+    }
     let stayed_before = before
         .order
         .iter()

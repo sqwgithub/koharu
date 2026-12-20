@@ -9,15 +9,18 @@ Open **Settings → Pipeline** and choose a model for each stage. Every model ru
 
 **Koharu Layout HighRes**, an RF-DETR segmenter, finds panels, speech bubbles, text, and sound effects, and gives each text block its mask and reading order. See [detection and OCR](/how-it-works/detection).
 
-Text, SFX, bubble, and panel thresholds set how confident each class must be; empty fields use the model's own. Lower thresholds keep more uncertain regions and may add false positives. Compare several representative pages before changing them, then run detection again on those pages.
+**Onomatopoeia** and **Style detection** are off by default. **Onomatopoeia** gives sound effects text blocks. **Style detection** has YuzuMarker.FontDetection read each text's style, which translation letters it in; with it off, every text takes **Antique**.
+
+Under **Advanced**, **Mask dilation** sets how many pixels each text's mask reaches past its glyphs, 3 when empty, and the text and onomatopoeia thresholds set how confident each must be; empty fields use the model's own, as balloons and panels always do. Lower thresholds keep more uncertain regions and may add false positives. Compare several representative pages before changing them, then run detection again on those pages.
 
 ## OCR
 
-| Model                                                                            | Reads                                               |
-| -------------------------------------------------------------------------------- | --------------------------------------------------- |
-| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | Japanese manga text                                 |
-| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | Japanese manga text                                 |
-| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | Japanese, Chinese, Korean, and English; the default |
+| Model                                                                                  | Reads                                               |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)               | Japanese manga text                                 |
+| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                        | Japanese manga text                                 |
+| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova)       | Japanese, Chinese, Korean, and English; the default |
+| [PaddleOCR-VL 1.8 manga](https://huggingface.co/mayocream/PaddleOCR-VL-1.8-manga-GGUF) | Japanese, Korean, and Chinese manga text            |
 
 Manga OCR AR is licensed CC BY-NC-SA 4.0, so choosing it holds you to non-commercial use. Check each model card for its license.
 
@@ -33,9 +36,9 @@ Manga OCR AR is licensed CC BY-NC-SA 4.0, so choosing it holds you to non-commer
     **LaMa**, fine-tuned on manga, is the default. Start here for routine lettering removal.
   </Tab>
   <Tab title="Generative">
-    **FLUX.3 Klein** and **Qwen-Image 2.1 Turbo** run on stable-diffusion.cpp and follow the **Prompt** in **Settings → Pipeline**, which by default asks the model to remove all text and keep everything else.
+    **FLUX.3 Klein**, **Qwen-Image 2.1 Turbo**, **Qwen-Image 2.1 Uncensored**, and **Ideogram 4.6 dev** run on stable-diffusion.cpp and follow the **Prompt** in **Settings → Pipeline**, which by default asks the model to remove all text and keep everything else.
 
-    These models need more download space, memory, and time. Describe the removal of lettering; typeset the translation with text layers. Qwen-Image 2.1 Turbo is under the Qwen Research License, for research and evaluation only.
+    These models need more download space, memory, and time. Describe the removal of lettering; typeset the translation with text layers. Qwen-Image 2.1 Uncensored is ChatR Labs' fine-tune of Qwen-Image 2.1, run in 8 steps with their Turbo LoRA. Qwen-Image 2.1 Turbo and Uncensored are under the Qwen Research License, for research and evaluation only. Ideogram 4.6 dev is under the Ideogram Non-Commercial Model Agreement, which allows commercial use only below 1 million US dollars in annual revenue.
 
   </Tab>
 </Tabs>

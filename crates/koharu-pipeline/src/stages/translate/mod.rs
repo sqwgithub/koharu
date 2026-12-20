@@ -140,6 +140,7 @@ struct Page {
     image: Option<String>,
     glossary: Vec<GlossaryEntry>,
     effective: Vec<GlossaryEntry>,
+    history: Vec<conversation::Exchange>,
     kept: Vec<(LayerId, LanguageIdentifier, TextAnswer)>,
 }
 
@@ -161,10 +162,10 @@ pub(crate) async fn translate(
     let translator = config.translator.clone();
     let global = config.glossary.clone();
     let read_global = global.clone();
-    let (read, vision) = (member.clone(), translator.vision);
+    let (read, vision, target) = (member.clone(), translator.vision, translator.target.clone());
     let page = tokio::task::spawn_blocking(move || {
         let _span = info_span!("read", stage = %Stage::Translate, page = read.index + 1).entered();
-        page(&read, vision, &read_global)
+        page(&read, vision, &read_global, &target)
     })
     .await??;
     let Some(page) = page else {
@@ -177,6 +178,7 @@ pub(crate) async fn translate(
         glossary,
         effective,
         kept,
+        history,
     } = page;
     if texts.is_empty() {
         return member
@@ -203,7 +205,7 @@ pub(crate) async fn translate(
         &member.cancel,
     );
     let Some(translations) = turn
-        .take(Some(conversation), &model)
+        .take(Some((conversation, &history)), &model)
         .instrument(info_span!("llm", texts = texts.len()))
         .await?
     else {
@@ -276,7 +278,12 @@ async fn translation_model(
 
 /// The page's texts the task works on, and the page itself when the model
 /// sees it; `None` when it has no text.
-fn page(member: &Member, vision: bool, global: &[GlossaryEntry]) -> Result<Option<Page>> {
+fn page(
+    member: &Member,
+    vision: bool,
+    global: &[GlossaryEntry],
+    target: &LanguageIdentifier,
+) -> Result<Option<Page>> {
     // A page with no scan, such as a blank one with typed text, goes
     // without its image.
     let seen = if vision { member.scan()? } else { None };
@@ -312,6 +319,7 @@ fn page(member: &Member, vision: bool, global: &[GlossaryEntry]) -> Result<Optio
             .cloned()
             .collect(),
         kept,
+        history: conversation::history(&project, member.page, target),
     }))
 }
 
@@ -447,11 +455,10 @@ fn applied(
     Ok(ops)
 }
 
-/// The target's plain English name from CLDR, such as Simplified Chinese.
-/// Chinese is named by its script, which its region implies, and another
-/// language drops a region its language implies, as ja-JP is Japanese. A
-/// language CLDR doesn't name fails, rather than going in as its tag.
-fn name(target: &LanguageIdentifier) -> Result<String> {
+/// The target as it's named: Chinese by its script, which its region implies,
+/// and another language without a region its language implies, as ja-JP is
+/// Japanese.
+fn named(target: &LanguageIdentifier) -> LanguageIdentifier {
     let mut target = target.clone();
     let expander = LocaleExpander::new_extended();
     if target.language == language!("zh") {
@@ -460,6 +467,22 @@ fn name(target: &LanguageIdentifier) -> Result<String> {
     } else {
         expander.minimize(&mut target);
     }
+    target
+}
+
+/// The target as PLaMo 3 Translate's chat template reads `target_lang`: the
+/// language and the script it's [`named`] by, in lower case, such as `zh-hans`.
+fn target_lang(target: &LanguageIdentifier) -> String {
+    let mut target = named(target);
+    target.region = None;
+    target.to_string().to_ascii_lowercase()
+}
+
+/// The target's plain English name from CLDR, such as Simplified Chinese, as
+/// it's [`named`]. A language CLDR doesn't name fails, rather than going in as
+/// its tag.
+fn name(target: &LanguageIdentifier) -> Result<String> {
+    let target = named(target);
     let english = DisplayNamesPreferences::from(&langid!("en"));
     let options = DisplayNamesOptions::default();
     let languages = LanguageDisplayNames::try_new(english, options)
@@ -483,7 +506,8 @@ mod tests {
     #[test]
     fn a_balloon_locked_while_translating_leaves_the_others_their_translation() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut session = Session::create(dir.path().join("test.khr"))?;
+        let mut session =
+            Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())?;
         let block = |x: f64| {
             json!({"kind": "block", "source": {
                 "content": "猫", "language": "ja",

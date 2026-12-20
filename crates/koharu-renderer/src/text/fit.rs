@@ -29,6 +29,20 @@ const CEILING: f32 = 256.0;
 const SMALL: f32 = 0.9;
 const GAIN: f32 = 1.1;
 
+/// Of an em, how much further past where one of them could start a best-fit
+/// text's lines may start, sharing an edge, than at its set size. Growing to
+/// the largest size its room held put a text's short last column in its
+/// balloon's curved corner, which held every column's head 1.4 em down.
+const SUNK: f32 = 0.5;
+
+/// Of an em, how far along them a path's columns may sit from the middle of
+/// their room: a text off it shrinks, down to `CENTRED` of its size, until it
+/// sits there, and grows only while it sits no more than that further off. A
+/// short column fitted only where a tapering balloon is widest, well above
+/// its middle.
+const DRIFT: f32 = 0.25;
+const CENTRED: f32 = 0.85;
+
 /// Lines placed at one scale.
 #[derive(Clone, Debug)]
 pub(super) struct Placed {
@@ -37,6 +51,11 @@ pub(super) struct Placed {
     /// The box the text was laid out in, in its own coordinates.
     pub frame: Rect,
     pub overflowed: bool,
+    /// How far the edge lines in a path share lies past where the earliest of
+    /// them could start, as a curve of the path holds one back.
+    pub sunk: f32,
+    /// How far a path's columns sit along them from the middle of their room.
+    pub off: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -48,16 +67,21 @@ pub(super) struct PlacedLine {
     /// The line box along the block axis.
     pub top: f32,
     pub pitch: f32,
-    /// How much of the box, at its top, is leading its ruby added.
+    /// How much of the box, at its top, is leading its ruby and emphasis
+    /// marks added.
     pub lead: f32,
+    /// How much of the box, at its foot, is leading emphasis marks under it
+    /// added.
+    pub trail: f32,
     /// The paragraph ends with this line.
     pub last: bool,
 }
 
 impl PlacedLine {
-    /// Its box without the leading its ruby added: its top and pitch.
+    /// Its box without the leading its ruby and emphasis marks added: its
+    /// top and pitch.
     pub(super) fn letters(&self) -> (f32, f32) {
-        (self.top + self.lead, self.pitch - self.lead)
+        (self.top + self.lead, self.pitch - self.lead - self.trail)
     }
 }
 
@@ -72,6 +96,7 @@ pub(super) fn fit(
     let words = segments(Breaking::Words);
     let set = place(styled, room, &words, 1.0);
     if !set.overflowed {
+        let set = centred(styled, room, &words, set);
         let placed = match fills(&styled.frame) && !dialogue {
             true => grow(styled, room, &words, set),
             false => set,
@@ -195,17 +220,47 @@ pub(super) fn fit(
     }
 }
 
+/// `set`, or when its columns sit more than `DRIFT` off the middle of their
+/// room, the largest scale down to `CENTRED` at which `segments` fit in it.
+fn centred(styled: &Styled, room: &Room, segments: &[Segment], set: Placed) -> Placed {
+    let size = segments
+        .iter()
+        .map(|segment| segment.size)
+        .fold(0.0, f32::max);
+    let off = |placed: &Placed| placed.off / (size * placed.scale).max(f32::EPSILON);
+    if off(&set) <= DRIFT {
+        return set;
+    }
+    let steps = ((1.0 - CENTRED) / 0.03).round() as usize;
+    (1..=steps)
+        .map(|step| 1.0 - 0.03 * step as f32)
+        .map(|scale| place(styled, room, segments, scale))
+        .find(|placed| !placed.overflowed && off(placed) <= DRIFT)
+        .unwrap_or(set)
+}
+
 /// The largest scale above 1 at which `segments`, which fit at 1 as `set`,
 /// still fit, breaking between words only: the scale doubles until they
 /// don't, then the gap is halved as shrinking halves it. A word that outgrows
 /// its line ends the growth rather than being hyphenated, a drawn-out sound
-/// too, which breaks only where its set size needs it.
+/// too, which breaks only where its set size needs it, and so does a curve
+/// sinking the edge its lines share `SUNK` further, or a path's shape moving
+/// its columns `DRIFT` further off the middle of their room.
 fn grow(styled: &Styled, room: &Room, segments: &[Segment], set: Placed) -> Placed {
     let overflows = |scale| overflows(styled, room, segments, scale);
     let set_hyphens = hyphens(segments, &set);
+    let size = segments
+        .iter()
+        .map(|segment| segment.size)
+        .fold(0.0, f32::max);
+    let em = |placed: &Placed| (size * placed.scale).max(f32::EPSILON);
+    let set_sunk = set.sunk / em(&set);
+    let set_off = set.off / em(&set);
     let at = |scale| {
         let mut placed = place(styled, room, segments, scale);
-        placed.overflowed |= hyphens(segments, &placed) > set_hyphens;
+        placed.overflowed |= hyphens(segments, &placed) > set_hyphens
+            || placed.sunk / em(&placed) > set_sunk + SUNK
+            || placed.off / em(&placed) > set_off + DRIFT;
         placed
     };
     let (mut low, mut best) = (1.0, set);
@@ -329,19 +384,24 @@ fn place(styled: &Styled, room: &Room, segments: &[Segment], scale: f32) -> Plac
     }
 }
 
-/// A line's pitch, and how much of it is leading its ruby added: its largest
-/// size, scaled, times the line height, and as CSS adds leading to a line with
-/// ruby, enough that its ruby would clear the letters of a line of the same
-/// above it.
-fn pitch(segments: &[Segment], scale: f32, line_height: f32) -> (f32, f32) {
+/// A line's pitch, and how much of it is leading its ruby and emphasis
+/// marks added before and after its letters: its largest size, scaled, times
+/// the line height, and as CSS adds leading to a line with ruby, and so with
+/// emphasis marks, enough that what reaches past its letters would clear
+/// those of a line of the same beside it.
+fn pitch(segments: &[Segment], scale: f32, line_height: f32) -> (f32, f32, f32) {
     let largest = |of: fn(&Segment) -> f32| segments.iter().map(of).fold(0.0, f32::max);
     let size = largest(|segment| segment.size);
     let set = size * line_height;
-    let lead = match largest(|segment| segment.ruby) {
+    let leading = |reach: f32| match reach {
         0.0 => 0.0,
-        rise => (rise + size * 0.5 - set).max(0.0),
+        reach => (reach + size * 0.5 - set).max(0.0),
     };
-    ((set + lead) * scale, lead * scale)
+    let (lead, trail) = (
+        leading(largest(|segment| segment.rise)),
+        leading(largest(|segment| segment.sink)),
+    );
+    ((set + lead + trail) * scale, lead * scale, trail * scale)
 }
 
 /// Point text: each paragraph on one line, as long as the longest, lines
@@ -360,6 +420,8 @@ fn point(styled: &Styled, segments: &[Segment], scale: f32) -> Placed {
         lines,
         frame: physical(styled.vertical, 0.0, 0.0, f64::from(room), f64::from(total)),
         overflowed: false,
+        sunk: 0.0,
+        off: 0.0,
     }
 }
 
@@ -430,6 +492,8 @@ fn boxed(
             f64::from(frame_v1),
         ),
         overflowed,
+        sunk: 0.0,
+        off: 0.0,
     }
 }
 
@@ -461,7 +525,7 @@ fn line(
     start: f32,
     room: f32,
     top: f32,
-    (pitch, lead): (f32, f32),
+    (pitch, lead, trail): (f32, f32, f32),
 ) -> PlacedLine {
     let last = range
         .end
@@ -474,6 +538,7 @@ fn line(
         top,
         pitch,
         lead,
+        trail,
         last,
     }
 }
@@ -489,11 +554,53 @@ struct InPath<'a> {
     /// centred.
     edge: Option<Side>,
     balance: Balance,
+    /// Whether the lines are columns, which slide across their room off a
+    /// curve holding down the edge they share.
+    vertical: bool,
     pitch: f32,
     lead: f32,
+    trail: f32,
+    /// The letters' em across a line, which keeps the air from the outline:
+    /// with the pitch's leading too, a column kept a sixth of an em more.
+    em: f32,
     air: f32,
     frame: Rect,
 }
+
+/// The edge every one of `spans` reaches on `side`, which lines aligned to it
+/// share.
+fn shared(side: Side, spans: &[(f32, f32)]) -> f32 {
+    match side {
+        Side::Low => spans.iter().map(|span| span.0).fold(f32::MIN, f32::max),
+        Side::High => spans.iter().map(|span| span.1).fold(f32::MAX, f32::min),
+    }
+}
+
+/// Where a block of lines sharing `side`'s `edge`, each `used` long in its
+/// one of `spans`, starts along the inline axis: centred on `centre`, unless
+/// that takes it past the shared edge or a line past its span's far end.
+fn block(side: Side, edge: f32, centre: f32, spans: &[(f32, f32)], used: &[f32]) -> f32 {
+    let longest = used.iter().copied().fold(0.0, f32::max);
+    let centred = centre - longest * 0.5;
+    match side {
+        Side::Low => {
+            let latest = (spans.iter().zip(used))
+                .map(|(span, used)| span.1 - used)
+                .fold(f32::MAX, f32::min);
+            centred.min(latest).max(edge)
+        }
+        Side::High => {
+            let earliest = (spans.iter().zip(used))
+                .map(|(span, used)| span.0 + used)
+                .fold(f32::MIN, f32::max);
+            (centred + longest).max(earliest).min(edge) - longest
+        }
+    }
+}
+
+/// The places across their room columns sharing an edge are tried at, past
+/// the one they're anchored at.
+const SLIDES: usize = 8;
 
 /// A side of the lines along the inline axis: where `Low` lines start or
 /// `High` ones end.
@@ -516,7 +623,7 @@ fn in_path<'a>(
     // does by its first paragraph's direction.
     let rtl = !styled.vertical
         && unicode_bidi::get_base_direction(styled.text.as_str()) == unicode_bidi::Direction::Rtl;
-    let (pitch, lead) = pitch(segments, scale, styled.line_height);
+    let (pitch, lead, trail) = pitch(segments, scale, styled.line_height);
     InPath {
         segments,
         scale,
@@ -532,8 +639,11 @@ fn in_path<'a>(
         } else {
             Balance::Even
         },
+        vertical: styled.vertical,
         pitch: pitch.max(0.01),
         lead,
+        trail,
+        em: size * scale,
         air: size * scale * inset,
         frame: physical(
             styled.vertical,
@@ -600,92 +710,29 @@ impl InPath<'_> {
     }
 
     /// The text in `count` lines about one axis, and what they cost. Each
-    /// line's span is where the outline holds the axis all along its band
-    /// widened by the air, less the air at both ends. A centred line takes as
+    /// line's span is where its band holds the axis and keeps the air from
+    /// the outline on every side. A centred line takes as
     /// much of it on both sides of the axis. Lines aligned to an edge start
     /// together, or end together, where Photoshop starts each where the shape
     /// does: they share the edge every span reaches, each runs from it to its
     /// own span's far end, so a lopsided balloon's longer side holds longer
     /// lines, and the block, as long as its longest line, is centred on the
-    /// axis as far as that allows. `None` when `count` lines can't hold it.
+    /// axis, or columns on the outline's middle along them, as far as that
+    /// allows. `None` when `count` lines can't hold it.
     fn lines(&self, count: usize) -> Option<(f32, Placed)> {
         let (bounds, pitch, air) = (self.outline.bounds, self.pitch, self.air);
         let total = pitch * count as f32;
-        let top = match self.anchor {
+        let anchored = match self.anchor {
             Anchor::Start => bounds.y0 as f32 + air,
             Anchor::Center => (bounds.y0 + bounds.y1) as f32 * 0.5 - total * 0.5,
             Anchor::End => bounds.y1 as f32 - air - total,
         };
-        let mut best = self.lines_at(count, top)?;
-        if self.balance != Balance::Columns || self.anchor != Anchor::Center || self.edge.is_none()
-        {
-            return Some(best);
-        }
-        // A sloping edge between adjacent balloons can shorten a column at
-        // the nominal centre. Shift the group sideways within its own outline
-        // when that uses more of its height and brings it closer to the centre.
-        let displacement = |placed: &Placed, offset: f32| {
-            let column = placed.lines.first()?;
-            let along = column.start + column.room * 0.5 - bounds.center().x as f32;
-            Some((along.powi(2) + offset.powi(2)) / pitch.powi(2))
+        let top = match (self.vertical, self.edge) {
+            (true, Some(side)) => self.slid(anchored, count, side),
+            _ => anchored,
         };
-        let centre = displacement(&best.1, 0.0)?;
-        best.0 += centre;
-        if !best.1.overflowed && centre < 0.01 {
-            return Some(best);
-        }
-        let limit = ((bounds.height() as f32 - total) * 0.5 - air).max(0.0);
-        for step in [0.25, 0.5, 0.75, 1.0] {
-            let shift = pitch * step;
-            if shift > limit {
-                break;
-            }
-            for offset in [-shift, shift] {
-                if let Some((cost, placed)) = self.lines_at(count, top + offset) {
-                    let score = cost + displacement(&placed, offset)?;
-                    if (placed.overflowed, score) < (best.1.overflowed, best.0) {
-                        best = (score, placed);
-                    }
-                }
-            }
-        }
-        Some(best)
-    }
-
-    fn lines_at(&self, count: usize, top: f32) -> Option<(f32, Placed)> {
-        let (bounds, pitch, air) = (self.outline.bounds, self.pitch, self.air);
-        let total = pitch * count as f32;
-        let bands: Vec<Spans> = (0..count)
-            .map(|line| {
-                let v0 = top + pitch * line as f32;
-                self.outline
-                    .band(f64::from(v0 - air), f64::from(v0 + pitch + air))
-            })
-            .collect();
-        let axis = room::axis(&bands).unwrap_or(bounds.center().x);
-        // Each line's span from start to end. A band with no room on the axis
-        // holds a line of none there, so a word forced into it overflows
-        // about the axis.
-        let spans: Vec<(f32, f32)> = bands
-            .iter()
-            .map(|spans| {
-                match self.edge {
-                    None => room::reach(spans, axis),
-                    Some(_) => room::holding(spans, axis),
-                }
-                .map(|(start, end)| (start as f32 + air, end as f32 - air))
-                .filter(|(start, end)| end > start)
-                .unwrap_or((axis as f32, axis as f32))
-            })
-            .collect();
-        // The edge every span reaches, which lines aligned to it share.
-        let shared = self.edge.map(|side| {
-            let edge = match side {
-                Side::Low => spans.iter().map(|span| span.0).fold(f32::MIN, f32::max),
-                Side::High => spans.iter().map(|span| span.1).fold(f32::MAX, f32::min),
-            };
-            (side, edge)
-        });
+        let (axis, spans) = self.spans(top, count);
+        let shared = self.edge.map(|side| (side, shared(side, &spans)));
         let rooms: Vec<f32> = spans
             .iter()
             .map(|&(start, end)| match shared {
@@ -706,6 +753,13 @@ impl InPath<'_> {
             .iter()
             .map(|range| lines::length(self.segments, range.clone(), self.scale))
             .collect();
+        // What the lines' breaks inside words cost, each half a line left
+        // empty, as `line_cost` weighs one, so a count that keeps its words
+        // whole can win over one that splits them.
+        let inside_words = (lines.lines.iter())
+            .filter(|range| self.segments[range.end - 1].inside_word)
+            .count() as f32
+            * 0.25;
         // The lines' unfilled shares squared, and far more for one longer
         // than its room, to compare line counts.
         let longest = used.iter().copied().fold(0.0, f32::max);
@@ -743,38 +797,29 @@ impl InPath<'_> {
                     }
                 })
                 .sum()
+        } + inside_words;
+        // Where a block sharing an edge starts: centred, unless that takes
+        // it past the shared edge or a line past its span's far end.
+        let middle = match self.vertical {
+            true => self.middle(top, count, axis),
+            false => None,
         };
-        // Where a block sharing an edge starts: centred on the axis, unless
-        // that takes it past the shared edge or a line past its span's far
-        // end.
-        let block = shared.map(|(side, edge)| {
-            // Vertically set Chinese dialogue shares a top edge. Centre the
-            // whole group in the frame, then constrain it to each column's span.
-            let middle = if self.balance == Balance::Columns {
-                bounds.center().x
-            } else {
-                axis
-            };
-            let centred = middle as f32 - longest * 0.5;
-            match side {
-                Side::Low => {
-                    let latest = spans
-                        .iter()
-                        .zip(&used)
-                        .map(|(span, used)| span.1 - used)
-                        .fold(f32::MAX, f32::min);
-                    centred.min(latest).max(edge)
+        let centre = middle.unwrap_or(axis as f32);
+
+        let block = shared.map(|(side, edge)| block(side, edge, centre, &spans, &used));
+        let sunk = shared
+            .map_or(0.0, |(side, edge)| {
+                let held = spans.iter().filter(|(start, end)| end > start);
+                match side {
+                    Side::Low => edge - held.map(|span| span.0).fold(f32::MAX, f32::min),
+                    Side::High => held.map(|span| span.1).fold(f32::MIN, f32::max) - edge,
                 }
-                Side::High => {
-                    let earliest = spans
-                        .iter()
-                        .zip(&used)
-                        .map(|(span, used)| span.0 + used)
-                        .fold(f32::MIN, f32::max);
-                    (centred + longest).max(earliest).min(edge) - longest
-                }
-            }
-        });
+            })
+            .max(0.0);
+        let off = match (middle, block) {
+            (Some(middle), Some(block)) => (block + longest * 0.5 - middle).abs(),
+            _ => 0.0,
+        };
         let placed = lines
             .lines
             .into_iter()
@@ -790,7 +835,7 @@ impl InPath<'_> {
                     start,
                     room,
                     top + pitch * at as f32,
-                    (pitch, self.lead),
+                    (pitch, self.lead, self.trail),
                 )
             })
             .collect();
@@ -801,9 +846,123 @@ impl InPath<'_> {
                 lines: placed,
                 frame: self.frame,
                 overflowed: lines.overflowed,
+                sunk,
+                off,
             },
         ))
     }
+    /// The axis `count` lines from `top` are on, and each line's span from
+    /// start to end. A band with no room on the axis holds a line of none
+    /// there, so a word forced into it overflows about the axis.
+    fn spans(&self, top: f32, count: usize) -> (f64, Vec<(f32, f32)>) {
+        let (pitch, air) = (self.pitch, self.air);
+        let bands: Vec<Spans> = (0..count)
+            .map(|line| {
+                // The letters' em, in the middle of the line's box between its
+                // ruby's and emphasis marks' leading.
+                let middle = top + pitch * line as f32 + (self.lead - self.trail + pitch) * 0.5;
+                let (v0, v1) = (middle - self.em * 0.5, middle + self.em * 0.5);
+                self.outline
+                    .padded(f64::from(v0), f64::from(v1), f64::from(air))
+            })
+            .collect();
+        let axis = room::axis(&bands).unwrap_or(self.outline.bounds.center().x);
+        let spans = bands
+            .iter()
+            .map(|spans| {
+                match self.edge {
+                    None => room::reach(spans, axis),
+                    Some(_) => room::holding(spans, axis),
+                }
+                .map(|(start, end)| (start as f32, end as f32))
+                .unwrap_or((axis as f32, axis as f32))
+            })
+            .collect();
+        (axis, spans)
+    }
+
+    /// The middle along them of the outline on `axis`, an em wide across the
+    /// middle of `count` columns from `top`. Their spans aren't the measure:
+    /// the air leaves only the wide end of a tapering room, and a room's
+    /// rounded foot ended a column's span sooner than the air its head kept.
+    fn middle(&self, top: f32, count: usize, axis: f64) -> Option<f32> {
+        let across = top + (self.pitch * count as f32 + self.lead - self.trail) * 0.5;
+        let band = self.outline.band(
+            f64::from(across - self.em * 0.5),
+            f64::from(across + self.em * 0.5),
+        );
+        room::holding(&band, axis).map(|(start, end)| ((start + end) * 0.5) as f32)
+    }
+
+    /// Where `count` columns sharing `side` start across their room, from
+    /// `anchored`: slid to where their block, each column an even share of
+    /// the text, sits nearest the middle of the outline along them with as
+    /// much room, the nearest to `anchored` of those within half a pixel,
+    /// when it sits a quarter of a column off it there. A short column in a
+    /// share tapering away from the balloon's side sat at the wide end until
+    /// it moved over to that side. Sliding for centring alone cost a page's
+    /// texts a tenth of their size. Centred across, a column beside a
+    /// balloon's tail, which rounds the room's corner, held every head 40
+    /// pixels down, and a short
+    /// column cut off by the line splitting a balloon between two texts held
+    /// a block 70 pixels up; a letterer sets the block off both.
+    fn slid(&self, anchored: f32, count: usize, side: Side) -> f32 {
+        let (bounds, pitch, air) = (self.outline.bounds, self.pitch, self.air);
+        let length = (self.segments.iter())
+            .map(|segment| segment.advance - segment.trailing)
+            .sum::<f32>()
+            * self.scale
+            / count as f32;
+        let used = vec![length; count];
+        // How far off centre the block sits from `top`, and the room its lines
+        // have from the edge they share.
+        let key = |top: f32| {
+            let (axis, spans) = self.spans(top, count);
+            let edge = shared(side, &spans);
+            let room: f32 = (spans.iter())
+                .map(|&(start, end)| match side {
+                    Side::Low => (end - edge).max(0.0),
+                    Side::High => (edge - start).max(0.0),
+                })
+                .sum();
+            let centre = self.middle(top, count, axis).unwrap_or(axis as f32);
+            let block = block(side, edge, centre, &spans, &used);
+            ((block + length * 0.5 - centre).abs(), room)
+        };
+        let (here, room) = key(anchored);
+        if here <= pitch * 0.25 {
+            return anchored;
+        }
+        // The air is kept from the letters' em, short of their boxes' ends.
+        let shift = self.lead - self.trail;
+        let (head, foot) = (
+            (shift + pitch - self.em) * 0.5,
+            (pitch - shift - self.em) * 0.5,
+        );
+        let (low, high) = (
+            bounds.y0 as f32 + air - head,
+            bounds.y1 as f32 - air - pitch * count as f32 + foot,
+        );
+        if high <= low {
+            return anchored;
+        }
+        // Of the places that leave the lines as much room, so sliding doesn't
+        // cost the text its size.
+        let tops: Vec<(f32, f32)> = (0..=SLIDES)
+            .map(|step| low + (high - low) * step as f32 / SLIDES as f32)
+            .map(|top| (key(top), top))
+            .filter(|((_, more), _)| *more >= room)
+            .map(|((off, _), top)| (off, top))
+            .chain([(here, anchored)])
+            .collect();
+        let best = tops.iter().map(|(off, _)| *off).fold(f32::MAX, f32::min);
+        tops.iter()
+            .filter(|(off, _)| *off <= best + 0.5)
+            .map(|(_, top)| *top)
+            .min_by(|a, b| (a - anchored).abs().total_cmp(&(b - anchored).abs()))
+            .unwrap_or(anchored)
+    }
+
     /// The text when no line count holds it: in the widest span a line's band
     /// across the outline reaches, less the air at its ends, or the bounds,
     /// running past the outline as overflowing box text does. The middle
@@ -835,6 +994,16 @@ impl InPath<'_> {
             Anchor::Center => middle as f32 - total * 0.5,
             Anchor::End => bounds.y1 as f32 - air - total,
         };
+        // Lines aligned to an edge start or end together in a block as long
+        // as the longest, centred in the span as `lines` centres one: from
+        // the span's start, a balloon's columns stood at its top.
+        let longest = (lines.lines.iter())
+            .map(|range| lines::length(self.segments, range.clone(), self.scale))
+            .fold(0.0, f32::max);
+        let (start, room) = match self.edge {
+            Some(_) if longest < room => (start as f32 + (room - longest) * 0.5, longest),
+            _ => (start as f32, room),
+        };
         Placed {
             scale: self.scale,
             lines: lines
@@ -845,15 +1014,17 @@ impl InPath<'_> {
                     line(
                         self.segments,
                         range,
-                        start as f32,
+                        start,
                         room,
                         top + pitch * at as f32,
-                        (pitch, self.lead),
+                        (pitch, self.lead, self.trail),
                     )
                 })
                 .collect(),
             frame: self.frame,
             overflowed: true,
+            sunk: 0.0,
+            off: 0.0,
         }
     }
 }
@@ -873,11 +1044,14 @@ mod tests {
             visible_end: 0,
             advance: advance + 1.0,
             trailing: 1.0,
+            tab: None,
             hyphen: 5.0,
             after,
             punctuation: false,
+            inside_word: false,
             size: 10.0,
-            ruby: 0.0,
+            rise: 0.0,
+            sink: 0.0,
         }
     }
 
@@ -897,8 +1071,10 @@ mod tests {
                 line_height: 1.2,
                 hyphenation: Some(Lang::English),
                 chinese: false,
+                vietnamese: false,
                 frame,
                 ruby: Vec::new(),
+                marks: Vec::new(),
             },
             room,
         ))
@@ -953,6 +1129,68 @@ mod tests {
         Ok(())
     }
 
+    /// The lines centred `words` take at their set size in a balloon `path`
+    /// outlines, with no margin.
+    fn balloon_lines(path: &str, words: Vec<Segment>) -> Result<Vec<Range<usize>>> {
+        let (mut styled, _) = in_box(0.0, 0.0, "none")?;
+        styled.align = Align::Center;
+        styled.frame = serde_json::from_value(serde_json::json!({
+            "path": {"path": path, "fit": "none", "anchor": "center", "inset": 0}
+        }))?;
+        let (_, placed) = fit(&styled, &Room::new(&styled.frame, false), false, |_| {
+            words.clone()
+        });
+        assert!(!placed.overflowed);
+        Ok(placed.lines.into_iter().map(|line| line.segments).collect())
+    }
+
+    #[test]
+    fn a_balloon_keeps_a_word_whole_when_both_layouts_fit() -> Result<()> {
+        // The word of the second and third takes 50 pixels including its
+        // space. At 51 both layouts fit; at 49 it must split to fit on two
+        // lines.
+        let lines = |width: u32, inside_word| {
+            let words = vec![
+                word(18.0, Break::Normal),
+                Segment {
+                    inside_word,
+                    ..word(20.0, Break::Normal)
+                },
+                word(29.0, Break::End),
+            ];
+            balloon_lines(&format!("M0 0 H{width} V25 H0 Z"), words)
+        };
+        assert_eq!(lines(51, false)?, [0..2, 2..3]);
+        assert_eq!(lines(51, true)?, [0..1, 1..3]);
+        assert_eq!(lines(49, true)?, [0..2, 2..3]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_balloon_takes_another_line_count_to_keep_a_word_whole() -> Result<()> {
+        // A balloon 50 wide but where two lines' letters fall, from 7 to 17
+        // and from 19 to 29 down, `wide` across. Six words 22 long fill
+        // three lines of 50 two to a line, or two of 100 three to a line,
+        // which leave more room unfilled; the second and third words make one,
+        // which a line of the three splits.
+        let lines = |wide: f64, inside_word| {
+            let (left, right) = (50.0 - wide / 2.0, 50.0 + wide / 2.0);
+            let path = format!(
+                "M25 0 H75 V7 H{right} V17 H75 V19 H{right} V29 H75 V36 H25 V29 H{left} V19 \
+                 H25 V17 H{left} V7 H25 Z"
+            );
+            let mut words = vec![word(22.0, Break::Normal); 6];
+            words[1].inside_word = inside_word;
+            words[5].after = Break::End;
+            balloon_lines(&path, words)
+        };
+        assert_eq!(lines(100.0, false)?, [0..2, 2..4, 4..6]);
+        assert_eq!(lines(100.0, true)?, [0..3, 3..6]);
+        // Where two lines can't hold three words, the word splits.
+        assert_eq!(lines(60.0, true)?, [0..2, 2..4, 4..6]);
+        Ok(())
+    }
+
     #[test]
     fn a_balloon_s_text_too_long_for_it_runs_past_its_top_and_foot_not_its_sides() -> Result<()> {
         // Eight words 25 long at their set size in a balloon 60 wide and 40
@@ -968,8 +1206,11 @@ mod tests {
             line_height: 1.2,
             hyphenation: None,
             chinese: false,
+            upright_latin: false,
+            vietnamese: false,
             frame: frame.clone(),
             ruby: Vec::new(),
+            marks: Vec::new(),
         };
         let mut words = vec![word(25.0, Break::Normal); 7];
         words.push(word(25.0, Break::End));
@@ -1002,8 +1243,10 @@ mod tests {
             line_height: 1.2,
             hyphenation: None,
             chinese: false,
+            vietnamese: false,
             frame: frame.clone(),
             ruby: Vec::new(),
+            marks: Vec::new(),
         };
         let mut words = vec![word(30.0, Break::Normal); 11];
         words.push(word(30.0, Break::End));
@@ -1047,19 +1290,24 @@ mod tests {
             line_height: 1.2,
             hyphenation: None,
             chinese: true,
+            vietnamese: false,
             frame: frame.clone(),
             ruby: Vec::new(),
+            marks: Vec::new(),
         };
         let character = |after| Segment {
             range: 0..0,
             visible_end: 0,
             advance: 21.0,
             trailing: 0.0,
+            tab: None,
             hyphen: 0.0,
             after,
             punctuation: false,
+            inside_word: false,
             size: 21.0,
-            ruby: 0.0,
+            rise: 0.0,
+            sink: 0.0,
         };
         let mut characters = vec![character(Break::Normal); 9];
         characters.push(character(Break::End));

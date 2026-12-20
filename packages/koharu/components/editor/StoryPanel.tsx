@@ -7,6 +7,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CommitTextarea } from '@/components/controls/CommitTextarea'
+import { ReadingNumber } from '@/components/controls/ReadingNumber'
+import { FindPanel } from '@/components/editor/FindPanel'
 import {
   findLayer,
   isBlockLayer,
@@ -16,7 +18,8 @@ import {
   type BlockLayer,
   type TextLayer,
 } from '@/lib/document'
-import { send, usePageStory, useProject } from '@/lib/queries'
+import { useFind } from '@/lib/find'
+import { send, showPage, usePageStory, useProject } from '@/lib/queries'
 import { deleteLayers, setSourceText, setText } from '@/lib/scene'
 import { useKoharuStore } from '@/lib/store'
 import { commands, type LayerId, type PageId } from '@koharu/ipc/protocol'
@@ -29,7 +32,6 @@ import {
 } from '@koharu/ui/components/dropdown-menu'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
-import { cn } from '@koharu/ui/lib/utils'
 
 /** Every page's texts in page order, each page's in the scene's reading order, as Clip Studio
  * Paint EX's Story Editor shows a work's text: a block's source and translation, and a text
@@ -37,16 +39,20 @@ import { cn } from '@koharu/ui/lib/utils'
  * A page's texts load as the list reaches them. Editing a field edits its layer; focusing it
  * selects the layer, showing its page first when the canvas shows another, as the page rail does.
  * Scrolling only browses: the list scrolls to the page the canvas shows when that changes, unless
- * the change came from the list itself, and to a text the canvas or Layers selects. */
+ * the change came from the list itself, and to a text the canvas, Layers, or Find selects. Find
+ * shows above it when it's asked for, and what it finds in place of it. */
 export function StoryPanel() {
   const { t } = useTranslation()
   const project = useProject().data
   const pages = project?.pages ?? []
   const shown = project?.page ?? null
+  const finding = useFind((state) => state.opened > 0)
+  const searching = useFind((state) => state.opened > 0 && state.find !== '')
   const list = useRef<HTMLDivElement>(null)
   // The page holding the focused field, kept mounted while it scrolls away, so an edit in
   // progress, or a composition, isn't lost with its field.
-  const [focused, setFocused] = useState<number | null>(null)
+  const [focused, setFocused] = useState<PageId | null>(null)
+  const focusedIndex = pages.findIndex((page) => page.id === focused)
   const virtualizer = useVirtualizer({
     count: pages.length,
     getScrollElement: () => list.current,
@@ -55,9 +61,9 @@ export function StoryPanel() {
     overscan: 2,
     rangeExtractor: (range) => {
       const indexes = defaultRangeExtractor(range)
-      return focused === null || indexes.includes(focused)
+      return focusedIndex < 0 || indexes.includes(focusedIndex)
         ? indexes
-        : [...indexes, focused].sort((a, b) => a - b)
+        : [...indexes, focusedIndex].sort((a, b) => a - b)
     },
     initialRect: { width: 280, height: 600 },
     observeElementRect: (instance, callback) =>
@@ -93,60 +99,65 @@ export function StoryPanel() {
     )
   }
   return (
-    <ScrollArea
-      className='min-h-0 flex-1'
-      viewportClassName='p-1'
-      viewportRef={list}
-      onWheel={() => {
-        following.current = false
-      }}
-      onPointerDown={() => {
-        following.current = false
-      }}
-    >
-      <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
-        {virtualizer.getVirtualItems().map((item) => {
-          const page = pages[item.index]
-          if (!page) return null
-          return (
-            <div
-              key={item.key}
-              ref={virtualizer.measureElement}
-              data-index={item.index}
-              className='absolute top-0 left-0 w-full'
-              style={{ transform: `translateY(${item.start}px)` }}
-              onFocus={() => setFocused(item.index)}
-              onBlur={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null)
-              }}
-            >
-              <StoryPage page={page.id} number={item.index + 1} shown={page.id === shown} />
-            </div>
-          )
-        })}
-      </div>
-    </ScrollArea>
+    <>
+      {finding && <FindPanel />}
+      {!searching && (
+        <ScrollArea
+          className='min-h-0 flex-1'
+          viewportClassName='p-1'
+          viewportRef={list}
+          onWheel={() => {
+            following.current = false
+          }}
+          onPointerDown={() => {
+            following.current = false
+          }}
+        >
+          <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((item) => {
+              const page = pages[item.index]
+              if (!page) return null
+              return (
+                <div
+                  key={item.key}
+                  className='absolute top-0 left-0 w-full'
+                  style={{ transform: `translateY(${item.start}px)` }}
+                  onFocus={() => setFocused(page.id)}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null)
+                  }}
+                >
+                  <StoryPage
+                    page={page.id}
+                    number={item.index + 1}
+                    shown={page.id === shown}
+                    measure={virtualizer.measureElement}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        </ScrollArea>
+      )}
+    </>
   )
 }
 
-/** Shows a page on the canvas as clicking it in the page rail does: it alone selected among the
- * pages, and no layer. */
-function useShowPage() {
-  return useMutation({
-    mutationFn: (page: PageId) => {
-      const { selectPages, selectLayers } = useKoharuStore.getState()
-      selectPages([page])
-      selectLayers([])
-      return commands.show(page, null)
-    },
-  })
-}
-
 /** A page's heading, which shows the page, and its texts, read when the list first reaches it. */
-function StoryPage({ page, number, shown }: { page: PageId; number: number; shown: boolean }) {
+function StoryPage({
+  page,
+  number,
+  shown,
+  measure,
+}: {
+  page: PageId
+  number: number
+  shown: boolean
+  measure: (node: Element | null) => void
+}) {
   const { t } = useTranslation()
   const data = usePageStory(page).data
-  const show = useShowPage()
+  const show = useMutation({ mutationFn: showPage })
   // The scene's order, each text found in the page as it shows; one the page doesn't have yet,
   // between the two reads of a change, waits for the next.
   const texts = useMemo(
@@ -162,8 +173,11 @@ function StoryPage({ page, number, shown }: { page: PageId; number: number; show
     [data],
   )
 
+  // Measured once its texts are in, so their height is the page's first measurement, which the
+  // list makes up for above the fold whichever way it scrolls; a page measured again as it grows
+  // isn't while scrolling up, and would push the list down.
   return (
-    <section className='grid gap-1 pb-3'>
+    <section ref={data ? measure : undefined} data-index={number - 1} className='grid gap-1 pb-3'>
       <h3 data-shown={shown} className='pt-1'>
         <Button
           type='button'
@@ -194,21 +208,6 @@ function StoryPage({ page, number, shown }: { page: PageId; number: number; show
   )
 }
 
-/** A text's place in reading order, as a badge: filled for dialogue, outlined for a sound
- * effect, as the canvas draws it while Story shows. */
-function ReadingNumber({ number, sfx }: { number: number; sfx: boolean }) {
-  return (
-    <span
-      className={cn(
-        'inline-grid h-4 min-w-4 place-items-center rounded-full border border-primary px-1 text-[9px] leading-none font-semibold tabular-nums',
-        sfx ? 'bg-background text-primary' : 'bg-primary text-primary-foreground',
-      )}
-    >
-      {number}
-    </span>
-  )
-}
-
 /** A text's number and fields, highlighted while its layer, or one of a block's parts, is
  * selected. Under its number, while the pointer is on it or it's selected, a block shows a button
  * that translates it alone, and every text a menu that deletes it, and reads or cleans up a block
@@ -235,7 +234,7 @@ function StoryText({
     state.selectedLayers.some((selected) => ids.includes(selected)),
   )
   const setStoryHover = useKoharuStore((state) => state.setStoryHover)
-  const show = useShowPage()
+  const show = useMutation({ mutationFn: showPage })
 
   const focus = () => {
     const { selectedLayers, selectLayers } = useKoharuStore.getState()
@@ -257,6 +256,16 @@ function StoryText({
   })
 
   const name = plainText(isBlockLayer(layer) ? (layer.translation ?? layer.source) : layer)
+  // That a block is a sound effect, and its kernel when it isn't antique, the common case, so a
+  // wrong guess stands out.
+  const kernel = isBlockLayer(layer) ? layer.translation?.style?.kernel : undefined
+  const kind =
+    [
+      isBlockLayer(layer) && layer.role === 'sfx' ? t('story.sfx') : null,
+      kernel && kernel !== 'antique' ? t(`styles.kernels.${kernel}`) : null,
+    ]
+      .filter(Boolean)
+      .join(' · ') || null
   const field =
     'min-h-8 w-full max-w-full min-w-0 resize-none overflow-hidden rounded-md bg-background px-1.5 py-1 text-[12px] leading-4 md:text-[12px]'
   return (
@@ -332,9 +341,9 @@ function StoryText({
       <div className='grid min-w-0 gap-1'>
         {isBlockLayer(layer) ? (
           <>
-            {layer.role === 'sfx' && (
+            {kind && (
               <span className='px-0.5 text-[8px] font-medium tracking-[0.06em] text-muted-foreground uppercase'>
-                {t('story.sfx')}
+                {kind}
               </span>
             )}
             <CommitTextarea

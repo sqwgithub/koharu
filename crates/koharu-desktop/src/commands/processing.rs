@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use koharu_pipeline::{Area, Event, Inpainter, PipelineConfig, RunId, Stage, Target};
+use koharu_pipeline::{Area, Event, Inpainter, Onto, PipelineConfig, RunId, Stage, Target};
 use tauri::State;
 
 use super::Result;
@@ -25,10 +25,10 @@ pub fn run_pipeline(
     )?)
 }
 
-/// Fills the area the marquee and the lasso marked with `model` after
-/// `prompt`, or the inpainter's own prompt when there's none, as Photoshop's
-/// Generative Fill does with the model its bar shows; `None` while no area is
-/// marked. The model is this run's only, in the settings' place.
+/// Fills the area the marquee, the lasso, and the magic wand marked with
+/// `model` after `prompt`, or the inpainter's own prompt when there's none, as
+/// Photoshop's Generative Fill does with the model its bar shows; `None` while
+/// no area is marked. The model is this run's only, in the settings' place.
 #[tauri::command]
 #[specta::specta]
 pub async fn fill(
@@ -46,7 +46,7 @@ pub async fn fill(
         page,
         area: Area { rect, pixels },
         prompt,
-        layer: None,
+        onto: Onto::New,
     };
     Ok(Some(app.process(
         target,
@@ -67,7 +67,7 @@ pub async fn recognize_selection(app: State<'_, Arc<App>>) -> Result<Option<RunI
         page,
         area: Area { rect, pixels },
         prompt: None,
-        layer: None,
+        onto: Onto::New,
     };
     Ok(Some(app.process(
         target,

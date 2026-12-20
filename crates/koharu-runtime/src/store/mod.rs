@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use lock::lock;
-pub(crate) use remove::remove_others;
+pub(crate) use remove::{beside, remove_others};
 
 /// The store in Koharu's writable root, or the OS cache folder otherwise.
 /// A development launcher can select an existing store with KOHARU_DEV_STORE_DIR.

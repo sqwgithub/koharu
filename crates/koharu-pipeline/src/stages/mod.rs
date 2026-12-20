@@ -10,10 +10,18 @@ pub(crate) mod inpaint;
 pub(crate) mod recognize;
 pub(crate) mod translate;
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use anyhow::anyhow;
 use image::{DynamicImage, GrayImage, Luma};
+use koharu_renderer::Renderer;
 use koharu_scene::{Block, Content, Edit, LayerId, Op, PageId, Project, Rect, Session};
 use kurbo::{BezPath, ParamCurve as _};
 use parking_lot::Mutex;
@@ -45,13 +53,17 @@ pub(crate) struct Member {
     pub(crate) session: Arc<Mutex<Session>>,
     pub(crate) cancel: CancellationToken,
     pub(crate) resume: bool,
+    /// Whether the app was told the stage started on the page, which it's
+    /// told once, however many turns the stage takes.
+    pub(crate) started: Arc<AtomicBool>,
 }
 
 impl Member {
-    /// The page's scan, decoded, and the project it was read from; `None`
-    /// when the page is gone or has no scan.
-    pub(crate) fn scan(&self) -> anyhow::Result<Option<(Project, DynamicImage)>> {
-        let (project, bytes) = {
+    /// The page's scan, decoded, or the region of it the page shows, and the
+    /// project it was read from; `None` when the page is gone or has no scan.
+    /// Each stage reads the page's scan, so it decodes once for all of them.
+    pub(crate) fn scan(&self) -> anyhow::Result<Option<(Project, Arc<DynamicImage>)>> {
+        let (project, background) = {
             let session = self.session.lock();
             let project = session.project();
             let Some(background) = project
@@ -61,11 +73,17 @@ impl Member {
             else {
                 return Ok(None);
             };
-            let bytes = session.file(&background.file)?;
-            (project, bytes)
+            (project, background)
         };
+        let read = || Ok(self.session.lock().file(&background.file)?);
         let _span = info_span!("decode").entered();
-        Ok(Some((project, image::load_from_memory(&bytes)?)))
+        let decoded = Renderer::get().decoded(background.file, read)?;
+        let scan = match background.region {
+            // A long strip's pages share its decoding, as they're drawn.
+            Some(_) => Arc::new(background.crop(&decoded)),
+            None => decoded,
+        };
+        Ok(Some((project, scan)))
     }
 
     /// The blocks of `project`'s page the task works on, in reading order,
@@ -155,8 +173,9 @@ pub(crate) struct FailedPage {
 
 impl Task {
     /// `work` on the GPU thread at the task's place in line, with `members`
-    /// started then. A stopped run's work is dropped unrun, and a panicking
-    /// model fails its run rather than the thread every model is on.
+    /// started then, on their first turn. A stopped run's work is dropped
+    /// unrun, and a panicking model fails its run rather than the thread every
+    /// model is on.
     pub(crate) async fn inference<T: Send + 'static>(
         &self,
         members: &[&Member],
@@ -200,9 +219,11 @@ impl Task {
         }
     }
 
+    /// The Started events of `members` not yet started, which are then.
     fn started_events(&self, members: &[&Member]) -> Vec<Event> {
         members
             .iter()
+            .filter(|member| !member.started.swap(true, Ordering::Relaxed))
             .map(|member| Event::Started {
                 run: member.run,
                 page: member.page,
@@ -215,7 +236,7 @@ impl Task {
 pub(crate) struct AreaWork {
     pub(crate) area: crate::Area,
     pub(crate) prompt: Option<String>,
-    pub(crate) layer: Option<LayerId>,
+    pub(crate) onto: crate::Onto,
 }
 
 /// What a stage needs besides its pages: the run's settings, its painted
@@ -294,7 +315,14 @@ pub(crate) async fn run(mut task: Task, inputs: Inputs) -> anyhow::Result<()> {
 /// translation, which loads none and doesn't wait for the GPU.
 pub(crate) fn key(stage: Stage, config: &PipelineConfig) -> Option<Key> {
     let name = match stage {
-        Stage::Detect => config.detector.model.to_string(),
+        Stage::Detect => {
+            let detector = &config.detector;
+            // With the font model, it's another load.
+            match detector.style {
+                true => format!("{} reading styles", detector.model),
+                false => detector.model.to_string(),
+            }
+        }
         Stage::Recognize => config.recognizer.model.to_string(),
         Stage::Inpaint => config.inpainter.model.to_string(),
         Stage::Translate | Stage::Glossary => {

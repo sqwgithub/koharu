@@ -348,6 +348,7 @@ mod tests {
                 session: session.clone(),
                 cancel: CancellationToken::new(),
                 resume: false,
+                started: Default::default(),
             })
             .collect()
     }
@@ -355,7 +356,7 @@ mod tests {
     #[test]
     fn groups_exact_sound_effects_across_included_pages_and_language_pairs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut session = Session::create(dir.path().join("book.khr"))?;
+        let mut session = Session::create(dir.path().join("book.khr"), Default::default())?;
         let mut ops = vec![];
         for (i, items) in [
             vec![

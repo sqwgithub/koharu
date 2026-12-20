@@ -8,7 +8,10 @@ use koharu_llama::{
 use llguidance::{Matcher, ParserFactory, api::TopLevelGrammar};
 
 use super::{Engine, Job};
-use crate::local::{Sampling, markup};
+use crate::local::{
+    Sampling,
+    markup::{self, Markers},
+};
 
 pub(super) enum Picker {
     /// llama.cpp's sampler chain.
@@ -24,7 +27,7 @@ pub(super) enum Picker {
     /// reply's start, so a reply whose first text past whitespace can't open
     /// it is answer from that token on, as llama.cpp's Gemma 4 grammar holds
     /// an optional thought and then the schema
-    /// (common/parsers/gemma4.cpp at b12565).
+    /// (common/parsers/gemma4.cpp at b12914).
     Reasoning {
         first: Box<Picker>,
         /// The marker the reply opens its reasoning with, until it has.
@@ -154,7 +157,7 @@ impl Engine<'_> {
             .map(|schema| self.grammar(schema))
             .transpose()?;
         let answer = Picker::sampled(&job.sampling, grammar, self.model, history)?;
-        let Some((open, close)) = job.answer_after else {
+        let Some(Markers { open, close }) = job.answer_after else {
             return Ok(answer);
         };
         Ok(Picker::Reasoning {
@@ -192,13 +195,14 @@ fn guided(
     context: &LlamaContext,
     index: i32,
 ) -> LlamaToken {
-    let logits = context.get_logits_ith(index);
+    let logits = context.logits_ith(index);
     let token = LlamaToken(first_highest(logits.iter().copied()) as i32);
-    let allowed = !matcher.is_stopped()
-        && !model.vocab().is_eog(token)
-        && matcher
+    let allowed = match matcher.is_stopped() || model.vocab().is_eog(token) {
+        true => false,
+        false => matcher
             .validate_tokens(&[token.0.cast_unsigned()])
-            .is_ok_and(|valid| valid == 1);
+            .is_ok_and(|valid| valid == 1),
+    };
     let token = if allowed {
         token
     } else {

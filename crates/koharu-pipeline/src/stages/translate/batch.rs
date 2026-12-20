@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn skipping_a_page_during_a_request_commits_only_the_other_pages() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut session = Session::create(directory.path().join("batch.khr"))?;
+        let mut session = Session::create(directory.path().join("batch.khr"), Default::default())?;
         let mut ops = Vec::new();
         for index in 0..2 {
             let page = format!("$p{index}");
@@ -769,6 +769,7 @@ mod tests {
                 session: session.clone(),
                 cancel: CancellationToken::new(),
                 resume: false,
+                started: Default::default(),
             })
             .collect();
         let requested = lines(&project, &members, &[])?;
@@ -808,7 +809,7 @@ mod tests {
     #[test]
     fn selected_block_uses_its_story_badge_and_neighbors_saved_translation() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut session = Session::create(directory.path().join("story.khr"))?;
+        let mut session = Session::create(directory.path().join("story.khr"), Default::default())?;
         let ops = [
             json!({"op":"add_page", "id":"$p", "index":0, "size":{"width":100,"height":100}}),
             json!({"op":"add_layer","page":"$p","index":0,"layer":{"kind":"text","content":[{"insert":"Title"}]}}),
@@ -834,6 +835,7 @@ mod tests {
             session: std::sync::Arc::new(parking_lot::Mutex::new(session)),
             cancel: CancellationToken::new(),
             resume: false,
+            started: Default::default(),
         };
         let selected = lines(&project, &[member], &[])?;
         assert_eq!(selected.len(), 1);

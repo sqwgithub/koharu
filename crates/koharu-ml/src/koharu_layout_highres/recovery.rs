@@ -123,8 +123,8 @@ impl Detected {
                 if let Some(i) = effect {
                     let owner = self.0[i].bbox;
                     let box_on_page = [l + x as f32, t + y as f32, r + x as f32, b + y as f32];
-                    let style = measure::glyph_mask(&candidate.mask, candidate.bbox, pixels)
-                        .typography(pixels);
+                    let (mask, _) = measure::glyph_mask(&candidate.mask, candidate.bbox, pixels);
+                    let style = mask.typography(pixels);
                     if share(box_on_page, owner) < 0.95
                         || !balloons
                             .iter()

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
 
 use crate::{
-    Change, Edit, Error, Hash, History, LayerId, Project, ProjectId, Rect, Result, Revision, Tiles,
-    change, edit, project::Picture, store::Store, tiles,
+    Change, Edit, Error, Hash, History, LayerId, Meta, Project, ProjectId, Rect, Result, Revision,
+    Tiles, change, edit, project::Picture, store::Store, tiles,
 };
 
 /// A project file's extension, without the dot.
@@ -40,15 +40,20 @@ struct Step {
 }
 
 impl Session {
-    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+    /// A new project holding `meta`, as Preferences' styles, which an
+    /// InDesign document takes from the styles made with none open.
+    pub fn create(path: impl AsRef<Path>, meta: Meta) -> Result<Self> {
         let path = path.as_ref();
-        let (store, project) = Store::create(path)?;
+        let (store, project) = Store::create(path, meta)?;
         Ok(Self::assemble(store, path, project))
     }
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    /// The project at `path`. A file from before a project held its own
+    /// styles takes `meta`'s, as it drew with Preferences' then, and keeps
+    /// them from its first write.
+    pub fn open(path: impl AsRef<Path>, meta: Meta) -> Result<Self> {
         let path = path.as_ref();
-        let (store, project) = Store::open(path)?;
+        let (store, project) = Store::open(path, meta)?;
         Ok(Self::assemble(store, path, project))
     }
 
@@ -117,6 +122,14 @@ impl Session {
                 .collect(),
             current: self.undo.len(),
         }
+    }
+
+    /// The project as `edit` would leave it, without making it: nothing is
+    /// written and no step added, for a host to show a value while it's
+    /// still being chosen.
+    pub fn preview(&mut self, edit: &Edit) -> Result<Project> {
+        let tx = self.store.trial()?;
+        Ok(edit::run(&self.project, edit, &tx)?.0)
     }
 
     /// Runs `edit` as one undo step. If it fails, nothing changes.
@@ -375,7 +388,7 @@ mod tests {
             },
             bytes: encoded.len() as u64,
         };
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, Default::default())?;
         session.apply(Edit {
             label: "import".to_owned(),
             ops: vec![Op::AddExternalPage {
@@ -389,7 +402,7 @@ mod tests {
             Err(Error::NotFound(_))
         ));
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         assert_eq!(session.file(&file)?, encoded);
         std::fs::rename(&zip, &moved)?;
         assert!(matches!(
@@ -423,9 +436,10 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("old.khr");
-        let session = Session::create(&path)?;
+        let session = Session::create(&path, Default::default())?;
         session.store.conn().execute_batch(
-            "DROP TABLE glossary; DROP TABLE external_images; UPDATE project SET version = '1.0.0';",
+            "ALTER TABLE project DROP COLUMN meta;
+             DROP TABLE glossary; DROP TABLE external_images; UPDATE project SET version = '1.0.0';",
         )?;
         drop(session);
         let entry = GlossaryEntry {
@@ -436,7 +450,7 @@ mod tests {
             wiki_url: None,
             excluded_layers: Default::default(),
         };
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         assert!(session.project().glossary().is_empty());
         session.apply(Edit {
             label: "edit_glossary".to_owned(),
@@ -450,7 +464,7 @@ mod tests {
         assert!(session.project().glossary().is_empty());
         session.redo()?;
         drop(session);
-        let session = Session::open(&path)?;
+        let session = Session::open(&path, Default::default())?;
         assert_eq!(session.project().glossary(), &[entry]);
         Ok(())
     }
@@ -461,7 +475,7 @@ mod tests {
         use crate::{AliasSuggestion, TermLocation};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("names.khr");
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, Default::default())?;
         let setup = [
             json!({"op":"add_page","id":"$p","index":0,"size":{"width":200,"height":200}}),
             json!({"op":"add_layer","page":"$p","index":0,"layer":{"kind":"block","source":{"content":"望月玲愛"}}}),
@@ -535,7 +549,7 @@ mod tests {
         );
         session.apply(resolve(Some("玲愛".into())))?;
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         session.apply(propose())?;
         assert!(session.project().alias_suggestions().is_empty());
         assert_eq!(session.project().glossary()[0].translation, "玲愛");
@@ -548,7 +562,7 @@ mod tests {
         use crate::{TermLocation, TextSuggestion};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("correction.khr");
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, Default::default())?;
         let setup = [
             json!({"op":"add_page","id":"$p","index":0,"size":{"width":80,"height":80}}),
             json!({"op":"add_layer","page":"$p","index":0,"layer":{"kind":"block","source":{"content":"れあちゃん"},"translation":{"content":"蕾亚酱"}}}),
@@ -575,7 +589,7 @@ mod tests {
             suggestion: suggestion.clone(),
         }]))?;
         drop(session);
-        let mut session = Session::open(path)?;
+        let mut session = Session::open(path, Default::default())?;
         session.apply(edit(vec![Op::SetText {
             layer: line.layer.into(),
             text: "玲爱".into(),
@@ -601,12 +615,13 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("analysis.khr");
-        let session = Session::create(&path)?;
+        let session = Session::create(&path, Default::default())?;
         session.store.conn().execute_batch(
-            "DROP TABLE glossary_candidates; UPDATE project SET version = '1.1.0';",
+            "ALTER TABLE project DROP COLUMN meta;
+             DROP TABLE glossary_candidates; UPDATE project SET version = '1.1.0';",
         )?;
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         let name = GlossaryEntry {
             source: "青木".into(),
             translation: "Aoki".into(),
@@ -693,7 +708,7 @@ mod tests {
             ],
         })?;
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         assert_eq!(session.project().glossary(), &[other, excluded]);
         assert!(!session.project().keeps_original(&global, except, "KEY"));
         assert!(session.project().keeps_original(&global, kept, "KEY"));
@@ -715,7 +730,7 @@ mod tests {
         assert_eq!(session.project(), before);
         session.redo()?;
         drop(session);
-        assert_eq!(Session::open(path)?.project(), cleared);
+        assert_eq!(Session::open(path, Default::default())?.project(), cleared);
         Ok(())
     }
 
@@ -725,7 +740,7 @@ mod tests {
         use crate::{GlossaryEntry, GlossaryKind};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("terms.khr");
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, Default::default())?;
         let entry = GlossaryEntry {
             source: "保健室".into(),
             translation: "保健室".into(),
@@ -753,7 +768,7 @@ mod tests {
             ops,
         })?;
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         session.apply(Edit {
             label: "edit_glossary".into(),
             ops: vec![Op::ClearGlossary {
@@ -794,7 +809,7 @@ mod tests {
             }],
         })?;
         drop(session);
-        assert_eq!(Session::open(path)?.project(), cleared);
+        assert_eq!(Session::open(path, Default::default())?.project(), cleared);
         Ok(())
     }
 
@@ -803,7 +818,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("visibility.khr");
-        let mut session = Session::create(&path)?;
+        let mut session = Session::create(&path, Default::default())?;
         let edit = |ops: Vec<serde_json::Value>| Edit {
             label: "visibility".into(),
             ops: ops
@@ -820,13 +835,14 @@ mod tests {
             json!({"op":"add_layer","page":"$q","index":0,"layer":{"kind":"block","role":"sfx","source":{}}}),
         ]))?;
         session.store.conn().execute_batch(
-            "UPDATE project SET version = '1.3.0';
+            "ALTER TABLE project DROP COLUMN meta;
+             UPDATE project SET version = '1.3.0';
              ALTER TABLE project_options ADD COLUMN hide_sfx INTEGER NOT NULL DEFAULT 0;
              INSERT OR REPLACE INTO project_options (id, hide_sfx) VALUES (1, 1);
              UPDATE pages SET page = json_set(page, '$.hide_sfx', json('false'));",
         )?;
         drop(session);
-        let mut session = Session::open(&path)?;
+        let mut session = Session::open(&path, Default::default())?;
         let project = session.project();
         let [first, second]: [_; 2] = project.pages().collect::<Vec<_>>().try_into().unwrap();
         assert!(first.excluded);
@@ -843,7 +859,7 @@ mod tests {
         assert!(session.project().layer(individual)?.visible);
         session.redo()?;
         drop(session);
-        let session = Session::open(path)?;
+        let session = Session::open(path, Default::default())?;
         let project = session.project();
         assert!(!project.layer(individual)?.visible);
         assert!(project.layer(first.layers[1].id)?.visible);
@@ -854,7 +870,8 @@ mod tests {
     #[test]
     fn an_edit_that_runs_out_of_space_changes_nothing() {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let mut session = Session::create(dir.path().join("test.khr")).expect("a project");
+        let mut session = Session::create(dir.path().join("test.khr"), crate::Meta::default())
+            .expect("a project");
         let ops = [
             json!({"op": "add_page", "id": "$p", "index": 0, "size": {"width": 512, "height": 512}}),
             json!({"op": "add_layer", "page": "$p", "index": 0, "layer": {"kind": "raster"}}),

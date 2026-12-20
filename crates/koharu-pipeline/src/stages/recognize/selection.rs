@@ -33,9 +33,35 @@ pub(crate) async fn selection(
     else {
         return Ok(());
     };
-    let (texts, language) = super::infer(task, config, &[member], vec![crop]).await?;
-    let model = config.recognizer.model.to_string();
-    let text = texts.into_iter().next().expect("one crop was recognized");
+    let key = super::key(Stage::Recognize, config).expect("a local recognizer");
+    let recognizer = config.recognizer.model;
+    let model = recognizer.to_string();
+    let language = recognizer.language();
+    let reading = task
+        .inference(&[member], move |models| {
+            Ok(
+                match models.get(&key, |device| super::model::load(recognizer, device))? {
+                    super::Model::Torch(ocr) => {
+                        let [text] =
+                            ocr.inference(&[crop])?
+                                .try_into()
+                                .map_err(|_: Vec<String>| {
+                                    anyhow::anyhow!("expected one selection result")
+                                })?;
+                        Ok(text)
+                    }
+                    super::Model::PaddleOcrVl(ocr) => Err((ocr.clone(), crop)),
+                },
+            )
+        })
+        .await?;
+    let text = match reading {
+        Ok(text) => text,
+        Err((ocr, crop)) => tokio::select! {
+            text = ocr.text(crop) => text?,
+            () = member.cancel.cancelled() => return Ok(()),
+        },
+    };
     member
         .apply(Stage::Recognize, move |session| {
             let project = session.project();
@@ -186,7 +212,7 @@ mod tests {
     #[test]
     fn selection_ocr_inserts_one_undoable_block_between_its_neighbors() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut session = Session::create(dir.path().join("test.khr"))?;
+        let mut session = Session::create(dir.path().join("test.khr"), Default::default())?;
         let neighbor = |x, index| {
             json!({
                 "op":"add_layer","page":"$page","parent":"$balloon","index":index,

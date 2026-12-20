@@ -13,7 +13,7 @@ flowchart LR
   detection --> cleanup["クリーンアップ"]
   translation --> page["写植済みのページ"]
   cleanup --> page
-  page --> export["PNG、PSD、CBZ、PDF"]
+  page --> export["PNG、JPEG、WebP、AVIF、JPEG XL、PSD、CBZ、PDF"]
 ```
 
 ## 各工程が書き込むもの
@@ -66,7 +66,7 @@ flowchart LR
     多くの文字をモデルなしで埋める理由と、残りをモデルが描き直す方法。
   </Card>
   <Card title='翻訳' icon='languages' href='/ja/how-it-works/translation'>
-    プロジェクトごとに 1 つの会話、モデルが受け取るもの、ページを聞き直すとき。
+    モデルが受け取るもの、参照する前のページ、ページを聞き直すとき。
   </Card>
   <Card title='訳文の収め方' icon='a-large-small' href='/ja/how-it-works/lettering'>
     訳文を置く場所、文字の大きさ、色の決まり方。

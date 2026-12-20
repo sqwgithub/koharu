@@ -3,6 +3,7 @@
 //! balloon leaves it as is.
 
 mod free;
+mod kernel;
 mod room;
 mod simplify;
 mod size;
@@ -12,15 +13,17 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow};
 use icu_locale_core::{LanguageIdentifier, subtags::language};
 use koharu_scene::{
-    Align, Anchor, Block, Bounds, Color, Content, Direction, Fit, Frame, Layer, LayerId, PageId,
-    Path, PathFit, Project, Rgba, Role, Text, Transform,
+    Align, Anchor, Block, Bounds, Color, Content, Direction, Fit, Frame, Kernel, Layer, LayerId,
+    PageId, Path, PathFit, Project, Projection, Rgba, Role, Text,
 };
-use kurbo::{Affine, BezPath, Rect, Shape as _};
+use kurbo::{Affine, BezPath, Rect, Shape as _, Vec2};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 
 /// A text of the page, its translation in the room it has.
 struct Lettering<'p> {
+    /// The project it's in, whose faces it's laid out in.
+    project: &'p Project,
     id: LayerId,
     block: &'p Block,
     /// The balloon it's in.
@@ -61,24 +64,69 @@ pub(super) fn place(
             .filter_map(|(_, block)| block.source.style.chars.size)
             .collect(),
     );
-    // A balloon's room split is a flood over its pixels, run for each of its
-    // texts, so the texts are placed in parallel.
-    let mut letterings = blocks
+    let kernels = kernel::Kernels::new(project)?;
+    let on = project.page(page)?;
+    let requested: Vec<_> = blocks
         .into_par_iter()
         .filter_map(|(id, block)| {
             let text = match words.get(&id) {
-                Some(words) => translation(block, words, target),
+                Some(words) => translation(block, words, target, kernels.of(id)),
                 None => block.translation.clone()?,
             };
-            Some(lettering(project, id, block, text, source))
+            Some((id, block, text))
         })
+        .collect();
+    // Each balloon floods once: the second pass cuts its rooms from the first's.
+    let mut floods = room::Floods::default();
+    let rooms = room::for_blocks(
+        project,
+        on,
+        requested
+            .iter()
+            .map(|(id, block, _)| Some((*id, block.role))),
+        0.0,
+        &mut floods,
+    )?;
+    let mut letterings = requested
+        .into_par_iter()
+        .zip(rooms)
+        .map(|((id, block, text), room)| lettering(project, id, block, text, source, room))
         .collect::<Result<Vec<_>>>()?;
     let size = size::page(&letterings, source)?;
     let ink_widths = project.page(page)?.dialogue_ink_widths();
+    // The split's reach is a share of the page's size, which the balloons'
+    // texts measure in their shares.
+    if let Some(size) = size {
+        let rooms = room::for_blocks(
+            project,
+            on,
+            letterings.iter().map(|lettering| {
+                lettering
+                    .balloon
+                    .map(|_| (lettering.id, lettering.block.role))
+            }),
+            SPLIT * size,
+            &mut floods,
+        )?;
+        letterings = letterings
+            .into_par_iter()
+            .zip(rooms)
+            .map(|(lettering, room)| match lettering.balloon {
+                Some(_) => self::lettering(
+                    project,
+                    lettering.id,
+                    lettering.block,
+                    lettering.text,
+                    source,
+                    room,
+                ),
+                None => Ok(lettering),
+            })
+            .collect::<Result<Vec<_>>>()?;
+    }
     // The page, its balloons, the lines of its texts kept as they are, and
     // where every text's source lies, which its clean-up covers, drawn over
     // an earlier layer's lettering: what those that move keep within and off.
-    let on = project.page(page)?;
     let sheet = Rect::new(
         0.0,
         0.0,
@@ -91,7 +139,7 @@ pub(super) fn place(
         .filter(|lettering| !words.contains_key(&lettering.id))
         .filter_map(|lettering| {
             let text = lettering.block.translation.as_ref()?;
-            Some(size::lines(lettering.id, text))
+            Some(size::lines(project, lettering.id, text))
         })
         .collect::<Result<Vec<_>>>()?
         .concat();
@@ -125,6 +173,9 @@ pub(super) fn place(
             Ok(match size {
                 Some(page) => {
                     let (size, held) = size::lift(lettering, page, source)?;
+                    if held.is_none() && size <= page && lettering.balloon.is_some() {
+                        size::roomier(lettering, size)?;
+                    }
                     (Some(size), held.or((size > page).then_some(page)))
                 }
                 None => (None, None),
@@ -142,6 +193,7 @@ pub(super) fn place(
         &outlines,
         sheet,
     )?;
+    size::together(&mut letterings, &mut sizes)?;
     for (lettering, size) in letterings.iter_mut().zip(sizes) {
         lettering.letter(size, project.layer(lettering.id)?);
     }
@@ -161,51 +213,53 @@ fn balloons(layers: &[Layer], found: &mut Vec<(LayerId, BezPath)>) {
     }
 }
 
-/// `block`'s translation worded `words` in `target`.
-fn translation(block: &Block, words: &str, target: &LanguageIdentifier) -> Text {
-    let given = block.translation.clone().unwrap_or_else(|| {
+/// `block`'s translation worded `words` in `target`, lettered in `kernel`'s
+/// style, and at `weight` when its source is heavy.
+fn translation(
+    block: &Block,
+    words: &str,
+    target: &LanguageIdentifier,
+    (kernel, weight): (Kernel, Option<u16>),
+) -> Text {
+    let mut text = block.translation.clone().unwrap_or_else(|| {
         let mut blank = block.source.blank();
-        blank.style.chars.fill = None;
-        blank.style.chars.size = None;
-        blank.style.chars.stroke = None;
-        blank.style.chars.stroke_width = None;
+        let chars = &mut blank.style.chars;
+        chars.fill = None;
+        chars.size = None;
+        chars.stroke = None;
+        chars.stroke_width = None;
         blank
     });
-    Text {
-        content: given.content.replaced(words),
-        language: target.clone(),
-        ..given
-    }
+    text.content = text.content.replaced(words);
+    text.language = target.clone();
+    text.style.kernel = Some(kernel);
+    text.style.chars.weight = weight.or(text.style.chars.weight);
+    text
 }
 
-/// `text`, block `id`'s translation, in its room. It is vertical only when its
-/// source is and it's Japanese or Chinese, which are written so; any other
-/// language runs horizontally, turned by the source's tilt as the source is.
+/// Of the page's size, how far a balloon text's share reaches past the lines
+/// splitting the balloon among its texts, which aren't drawn: within a
+/// three-quarter margin, its letters keep a quarter of an em off one, and
+/// half an em off the other text's. A short text beside another, its share
+/// narrowing away from the balloon's side, fitted only at the wide end.
+const SPLIT: f64 = 0.5;
+
+/// `text`, block `id`'s translation, in its room, which reaches `reach` past
+/// the lines splitting its balloon. It is vertical only when its source is
+/// and it's Japanese or Chinese, which are written so; any other language
+/// runs horizontally, turned by the source's tilt as the source is.
 fn lettering<'p>(
     project: &'p Project,
     id: LayerId,
     block: &'p Block,
     text: Text,
     line: Option<f64>,
+    placement: room::Placement<'p>,
 ) -> Result<Lettering<'p>> {
-    let (page, holder) = project.parent(id)?;
     let source = &block.source;
-    let (balloon, room) = match holder {
-        Some(Layer {
-            id: holder,
-            content: Content::Balloon(balloon),
-            children,
-            ..
-        }) => match block.role {
-            // A remark across its edge is lettered as a free text.
-            Role::Text => match room::room(&balloon.outline, children, &page.layers, id)? {
-                Some(room) => (Some(*holder), Some(room)),
-                None => (None, None),
-            },
-            Role::Sfx => (Some(*holder), None),
-        },
-        _ => (None, None),
-    };
+    let (balloon, room) = placement
+        .room
+        .map_or((None, None), |(holder, room)| (Some(holder), room));
     let (frame, transform) = match room {
         Some(room) => turned(room, source.transform)?,
         None => (filled(&source.frame), source.transform),
@@ -227,9 +281,10 @@ fn lettering<'p>(
     });
     let widest = match balloon.is_some() || vertical {
         true => None,
-        false => free::widest(page, holder, id, source, line),
+        false => free::widest(placement.page, placement.holder, id, source, line),
     };
     Ok(Lettering {
+        project,
         id,
         block,
         balloon,
@@ -282,7 +337,13 @@ impl Lettering<'_> {
         });
         if let Some((stroke, width)) = outlined {
             let most = size.or(chars.size).map_or(width, |size| OUTLINE * size);
-            chars.stroke = Some(stroke);
+            // An outline of no hue is white or black, unlike its fill: read
+            // off a scan, a white or black one comes out grey, which looks
+            // dirty around the letters.
+            chars.stroke = Some(match grey(stroke) {
+                true => unlike(chars.fill),
+                false => stroke,
+            });
             chars.stroke_width = Some(width.min(most));
         }
         chars.size = size.or(chars.size);
@@ -293,15 +354,28 @@ impl Lettering<'_> {
 /// outline, scaled to a size read small from its source, had come to a third.
 const OUTLINE: f64 = 1.0 / 8.0;
 
+/// The most a colour's channels may differ for it to have no hue, and be set
+/// in black or white.
+const GREY: f32 = 0.1;
+
+const BLACK: Rgba = Rgba([0.0, 0.0, 0.0, 1.0]);
+const WHITE: Rgba = Rgba([1.0; 4]);
+
+/// Whether `colour` has no hue.
+fn grey(Rgba([red, green, blue, _]): Rgba) -> bool {
+    red.max(green).max(blue) - red.min(green).min(blue) < GREY
+}
+
+fn luminance(colour: Rgba) -> f32 {
+    Color::from(colour).discard_alpha().relative_luminance()
+}
+
 /// The colour of an outline around `fill`: black around a light one, and white
 /// around any other, the renderer's black included.
 fn unlike(fill: Option<Rgba>) -> Rgba {
-    let luminance = fill.map_or(0.0, |fill| {
-        Color::from(fill).discard_alpha().relative_luminance()
-    });
-    match luminance > 0.5 {
-        true => Rgba([0.0, 0.0, 0.0, 1.0]),
-        false => Rgba([1.0; 4]),
+    match fill.is_some_and(|fill| luminance(fill) > 0.5) {
+        true => BLACK,
+        false => WHITE,
     }
 }
 
@@ -322,23 +396,30 @@ fn patch(text: &Text) -> Value {
         "style": {
             "chars": {
                 "size": chars.size,
+                "weight": chars.weight,
                 "fill": chars.fill,
                 "stroke": chars.stroke,
                 "stroke_width": chars.stroke_width,
             },
             "align": text.style.align,
+            "kernel": text.style.kernel,
         },
     }})
 }
 
-/// A frame of `room`, filled at every render, and where it lies: `source`'s
-/// tilt about the room's centre, the room turned back by it into the text's
-/// own coordinates, which the turn takes onto the page again.
-fn turned(
-    room: BezPath,
-    Transform([[a, _, _], [d, _, _]]): Transform,
-) -> Result<(Frame, Transform)> {
-    let turn = Affine::rotate_about(d.atan2(a), room.bounding_box().center());
+/// A frame of `room`, filled at every render, and where it lies: the tilt
+/// `source`'s map gives its lines where the room's centre lies, about that
+/// centre, the room turned back by it into the text's own coordinates,
+/// which the turn takes onto the page again. A balloon is flat, so a source
+/// in perspective gives only its tilt there.
+fn turned(room: BezPath, source: Projection) -> Result<(Frame, Projection)> {
+    let center = room.bounding_box().center();
+    let along = source
+        .inverse()
+        .and_then(|inverse| inverse.map(center))
+        .and_then(|at| Some(source.map(at + (1.0, 0.0))? - source.map(at)?))
+        .unwrap_or(Vec2::new(1.0, 0.0));
+    let turn = Affine::rotate_about(along.y.atan2(along.x), center);
     let path = Path::try_from((turn.inverse() * room).to_svg()).map_err(|error| anyhow!(error))?;
     let frame = Frame::Path {
         path,
@@ -346,7 +427,7 @@ fn turned(
         anchor: Anchor::Center,
         inset: Frame::DEFAULT_INSET,
     };
-    Ok((frame, Transform::from(turn)))
+    Ok((frame, turn.into()))
 }
 
 /// `frame` filled at every render, centred.
@@ -381,7 +462,7 @@ fn boxed(rect: Rect) -> Frame {
 mod tests {
     use anyhow::{Context as _, Result, bail};
     use icu_locale_core::langid;
-    use koharu_renderer::{Renderer, RendererConfig};
+    use koharu_renderer::Renderer;
     use koharu_scene::{Created, Edit, Op, Session};
 
     use super::*;
@@ -399,7 +480,8 @@ mod tests {
         dir: &tempfile::TempDir,
         layers: &[(&str, Option<&str>, Value)],
     ) -> Result<(Session, Vec<LayerId>)> {
-        let mut session = Session::create(dir.path().join("test.khr"))?;
+        let mut session =
+            Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())?;
         let mut ops = vec![
             json!({"op": "add_page", "id": "$p", "index": 0, "size": {"width": 400, "height": 400}}),
         ];
@@ -442,15 +524,13 @@ mod tests {
     }
 
     /// The translations `words`' blocks get once placed into `target`, in
-    /// installed fonts, so no test downloads one.
+    /// installed fonts, as a project with no styles sets them, so no test
+    /// downloads one.
     fn lettered(
         session: &mut Session,
         words: &[(LayerId, &str)],
         target: &LanguageIdentifier,
     ) -> Result<Vec<Text>> {
-        Renderer::get().set_config(RendererConfig {
-            font_families: Vec::new(),
-        });
         let project = session.project();
         let page = project.pages().next().context("a page")?.id;
         let translated: Vec<_> = words
@@ -570,7 +650,7 @@ mod tests {
         );
         session.redo()?;
         drop(session);
-        let mut session = Session::open(dir.path().join("test.khr"))?;
+        let mut session = Session::open(dir.path().join("test.khr"), Default::default())?;
         assert!(session.project().ink_suggestions(&[])?.is_empty());
         for (i, expected) in [
             Rgba([0.0, 0.0, 0.0, 1.0]),
@@ -711,9 +791,14 @@ mod tests {
         let Frame::Path { path, fit, .. } = text.frame else {
             bail!("{:?}", text.frame);
         };
-        // The right half of the balloon, as the right text's room.
+        // The right half of the balloon, as the right text's room, reaching
+        // past the split by a share of the page's size, the text's own.
+        let size = text.style.chars.size.context("a size")?;
         let room = BezPath::from_svg(path.as_str())?.bounding_box();
-        assert!(room.x0 > 50.0 && room.x1 <= 200.5, "{room:?}");
+        assert!(
+            room.x0 > 50.0 - SPLIT * size && room.x1 <= 200.5,
+            "{room:?}"
+        );
         assert_eq!(fit, koharu_scene::PathFit::Best);
         assert_eq!(text.direction, Direction::Horizontal);
 
@@ -742,9 +827,11 @@ mod tests {
         let Frame::Path { path, .. } = text.frame else {
             bail!("{:?}", text.frame);
         };
-        // The remark keeps the balloon's left half.
+        // The remark keeps the balloon's left half, which the text's room
+        // reaches into by a share of the page's size, the text's own.
+        let size = text.style.chars.size.context("a size")?;
         let room = BezPath::from_svg(path.as_str())?.bounding_box();
-        assert!(room.x0 > 50.0, "{room:?}");
+        assert!(room.x0 > 50.0 - SPLIT * size, "{room:?}");
         Ok(())
     }
 
@@ -814,13 +901,14 @@ mod tests {
             ],
         )?;
         let text = placed(&mut session, ids[1], &langid!("en"))?;
-        let Transform([[a, _, _], [d, _, _]]) = text.transform;
+        let turn = text.transform.affine().context("a turn")?;
+        let [a, d, ..] = turn.as_coeffs();
         assert!((d.atan2(a).to_degrees() - 10.0).abs() < 1e-6);
         // Turned onto the page, its frame is the balloon again.
         let Frame::Path { path, .. } = text.frame else {
             bail!("{:?}", text.frame);
         };
-        let onto = Affine::from(text.transform) * BezPath::from_svg(path.as_str())?;
+        let onto = turn * BezPath::from_svg(path.as_str())?;
         let room = onto.bounding_box();
         assert!(
             room.x0.abs() < 0.01 && (room.x1 - 200.0).abs() < 0.01,
@@ -1007,9 +1095,11 @@ mod tests {
             &langid!("en"),
         )?;
         let size = texts[2].style.chars.size.context("a size")?;
-        assert_eq!((margin(&texts[0])?, margin(&texts[1])?), (1.0, 1.0));
+        // Held only at the page's size, which they set, they narrow theirs to
+        // three quarters without drawing 15% larger.
+        assert_eq!((margin(&texts[0])?, margin(&texts[1])?), (0.75, 0.75));
         assert!((0.5..1.0).contains(&margin(&texts[2])?), "{:?}", texts[2]);
-        assert!(size::drawn(tight, &texts[2])? >= 0.99 * size);
+        assert!(size::drawn(&session.project(), tight, &texts[2])? >= 0.99 * size);
         // Placed alone, the texts it leaves set the size still.
         let alone = placed(&mut session, tight, &langid!("en"))?;
         let again = alone.style.chars.size.context("a size")?;
@@ -1075,7 +1165,7 @@ mod tests {
         assert_eq!(fit(&texts[3])?, PathFit::None);
         assert!(beside < 0.9 * size, "{beside} against {size}");
         let laid = Renderer::get()
-            .layout(ids[7], &texts[3])?
+            .layout(&session.project(), ids[7], &texts[3])?
             .context("a layout")?;
         let left = laid
             .lines
@@ -1125,7 +1215,7 @@ mod tests {
             ],
             &langid!("en"),
         )?;
-        let page = size::drawn(ids[1], &texts[0])?;
+        let page = size::drawn(&session.project(), ids[1], &texts[0])?;
         let past = |text: &Text| -> Result<f64> {
             let Frame::Path { fit, .. } = text.frame else {
                 bail!("{:?}", text.frame);
@@ -1169,7 +1259,9 @@ mod tests {
         assert_eq!(fit, Fit::Shrink);
         // As drawn, outlines included.
         let drawn = |id: LayerId, text: &Text| -> Result<Vec<Rect>> {
-            let laid = Renderer::get().layout(id, text)?.context("a layout")?;
+            let laid = Renderer::get()
+                .layout(&session.project(), id, text)?
+                .context("a layout")?;
             Ok(laid.lines)
         };
         let (speech, sound) = (drawn(ids[1], &texts[0])?, drawn(ids[2], &texts[1])?);
@@ -1277,11 +1369,11 @@ mod tests {
             &langid!("en"),
         )?;
         let long = Renderer::get()
-            .layout(ids[0], &texts[0])?
+            .layout(&session.project(), ids[0], &texts[0])?
             .context("a layout")?;
         assert!(long.hyphens.is_empty() && long.scale >= 0.999, "{long:?}");
         assert_eq!(texts[2].style.chars.size, Some(16.0));
-        assert!(size::drawn(ids[2], &texts[2])? >= 15.9);
+        assert!(size::drawn(&session.project(), ids[2], &texts[2])? >= 15.9);
         Ok(())
     }
 }

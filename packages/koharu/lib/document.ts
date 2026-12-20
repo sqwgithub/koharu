@@ -38,6 +38,14 @@ export function walkLayers(layers: Layer[], ancestors: Layer[] = []): Placed[] {
   ])
 }
 
+/** What Select All Layers selects: every layer, those inside panels, balloons, and groups among
+ * them, as Photoshop's selects every layer, but the masks, which Photoshop keeps on their layer. */
+export function allLayers(layers: Layer[]): LayerId[] {
+  return walkLayers(layers)
+    .filter(({ layer }) => layer.kind !== 'mask')
+    .map(({ layer }) => layer.id)
+}
+
 export function findLayer(layers: Layer[], id: LayerId): Placed | undefined {
   return walkLayers(layers).find((placed) => placed.layer.id === id)
 }
@@ -158,6 +166,25 @@ export function effectiveLayerVisibility({ layer, ancestors }: Placed) {
 /** Whether a layer or a container above it is locked. */
 export function isLockedLayer({ layer, ancestors }: Placed): boolean {
   return layer.locked || ancestors.some((ancestor) => ancestor.locked)
+}
+
+/** Whether the scene lets a layer be deleted: neither it, a layer above it, nor one inside it is
+ * locked. The scene's `remove_layer` refuses a layer holding a lock, as Photoshop won't delete a
+ * group holding a locked layer. */
+export function isRemovableLayer(placed: Placed): boolean {
+  const inside = walkLayers(placed.layer.children ?? [])
+  const locked = isLockedLayer(placed) || inside.some(({ layer }) => layer.locked)
+  return !locked
+}
+
+/** What deleting `selected` removes: the outermost of those the scene lets go, so a selected
+ * layer still goes when the group it's in can't. */
+export function removableLayers(layers: Layer[], selected: LayerId[]): LayerId[] {
+  const removable = selected.filter((id) => {
+    const placed = findLayer(layers, id)
+    return placed && isRemovableLayer(placed)
+  })
+  return outermostLayers(layers, removable)
 }
 
 /** A rich text's characters. */

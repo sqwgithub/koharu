@@ -1,7 +1,6 @@
 'use client'
 
 import { BookA, BookOpenText, Bot, Layers3, ListChecks } from 'lucide-react'
-import { useHotkeys } from 'react-hotkeys-hook'
 import { useTranslation } from 'react-i18next'
 
 import { AgentPanel } from '@/components/editor/AgentPanel'
@@ -9,8 +8,9 @@ import { GlossaryPanel } from '@/components/editor/GlossaryPanel'
 import { LayersPanel } from '@/components/editor/LayersPanel'
 import { ReviewPanel } from '@/components/editor/ReviewPanel'
 import { StoryPanel } from '@/components/editor/StoryPanel'
+import { openFind } from '@/lib/find'
 import { useProject } from '@/lib/queries'
-import { shortcutLabel, shortcuts } from '@/lib/shortcuts'
+import { useKeyboard, useShortcut } from '@/lib/shortcuts'
 import { useKoharuStore, type Panel } from '@/lib/store'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@koharu/ui/components/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
@@ -32,10 +32,9 @@ export function RightSidebar() {
   const showPanel = useKoharuStore((state) => state.showPanel)
   // Photoshop's key for Layers, which switches between Layers and Story.
   const next = panel === 'layers' ? 'story' : 'layers'
-  useHotkeys(shortcuts.layers, () => showPanel(next), {
-    preventDefault: true,
-    useKey: true,
-  })
+  useShortcut('layers', () => showPanel(next), { preventDefault: true, enableOnFormTags: true })
+  useShortcut('find', openFind, { preventDefault: true, enableOnFormTags: true })
+  const keyboard = useKeyboard()
   // The shown tab in the accent colour, hovered or not, its underline too.
   const tab =
     'h-7 flex-none gap-1 px-1.5 text-[10px] font-semibold after:bg-primary data-active:text-primary data-active:hover:text-primary [&_svg]:size-3'
@@ -57,7 +56,7 @@ export function RightSidebar() {
               </TooltipTrigger>
               <TooltipContent side='bottom'>
                 {t(`${value}.title`)}
-                <span className='ml-2 opacity-60'>{shortcutLabel(shortcuts.layers)}</span>
+                <span className='ml-2 opacity-60'>{keyboard.label('layers')}</span>
               </TooltipContent>
             </Tooltip>
           ))}

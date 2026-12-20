@@ -17,7 +17,7 @@ use specta::Type;
 use crate::glossary::APPLICATION_MARKERS;
 use crate::{
     Background, Content, Created, Error, ExternalImage, GlossaryEntry, Hash, Layer, LayerId,
-    NewLayer, PageId, Project, Rect, Ref, Result, Size, Span, Text, Transform, Uuid, store::Tx,
+    NewLayer, PageId, Project, Projection, Rect, Ref, Result, Size, Span, Text, Uuid, store::Tx,
 };
 
 /// Where an op found a layer: its page and its path there. It holds only
@@ -52,7 +52,8 @@ pub struct Edit {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     /// Add a page at `index`: of `size`, or made from an added file, which
-    /// becomes its background and gives it its size.
+    /// becomes its background and gives it its size, or from the `region` of
+    /// it, which gives it the region's.
     #[schemars(skip)]
     AddPage {
         #[serde(default)]
@@ -62,9 +63,14 @@ pub enum Op {
         size: Option<Size>,
         #[serde(default)]
         background: Option<Hash>,
+        #[serde(default)]
+        region: Option<Rect>,
+        /// The name of the file it's made from: see `Page::name`.
+        #[serde(default)]
+        name: Option<String>,
     },
-    /// Set or clear a page's background. A new file must be an image of the
-    /// page's size.
+    /// Set or clear a page's background. A new file, or the region of it the
+    /// background shows, must be the page's size.
     SetBackground {
         page: Ref,
         background: Option<Background>,
@@ -148,14 +154,15 @@ pub enum Op {
         #[schemars(with = "Map<String, Value>")]
         patch: Value,
     },
-    /// Transform a layer by an affine in page space, by its kind, as
+    /// Transform a layer by a map in page space, by its kind, as
     /// Photoshop's Free Transform does: a text's or an image's `transform`,
     /// a block's translation or, without one, its source, a shape's `path`,
-    /// a panel's or a balloon's `outline`. A raster, a mask, and a block's
-    /// `cleanup` or `mask` only move, by whole pixels. A group fails.
+    /// a panel's or a balloon's `outline`. Only a text takes a perspective.
+    /// A raster, a mask, and a block's `cleanup` or `mask` only move, by
+    /// whole pixels. A group fails.
     TransformLayer {
         layer: Ref,
-        transform: Transform,
+        transform: Projection,
     },
     /// Replace a text layer's text, or a block's translation. A block without
     /// one gets one with its source's frame, transform, direction, and style.
@@ -263,6 +270,15 @@ pub enum Op {
         file: Hash,
         previous: ExternalImage,
         source: ExternalImage,
+    },
+    /// Change what the project holds beyond its pages with a JSON Merge
+    /// Patch (RFC 7396), as `update_layer` changes a layer, such as
+    /// `{"styles": {"rounded": {"Latn": {"italic": true}}}}` for the face a
+    /// kernel's style has in a script, an ISO 15924 code, which every text of
+    /// that style takes; `null` in its place clears it.
+    UpdateMeta {
+        #[schemars(with = "Map<String, Value>")]
+        patch: Value,
     },
 }
 
@@ -447,7 +463,17 @@ impl Run<'_, '_> {
                 index: at,
                 size,
                 background,
-            } => self.add_page(index, id.as_ref(), *at, *size, background.as_ref()),
+                region,
+                name,
+            } => self.add_page(
+                index,
+                id.as_ref(),
+                *at,
+                *size,
+                background.as_ref(),
+                *region,
+                name.as_deref(),
+            ),
             Op::SetBackground { page, background } => {
                 self.set_background(index, page, background.as_ref())
             }
@@ -693,7 +719,9 @@ impl Run<'_, '_> {
                     Some(Background {
                         file: *file,
                         visible: true,
+                        region: None,
                     }),
+                    None,
                 )?;
                 if !self.tx.has_blob(file)? {
                     self.project.external.insert(*file, source.clone());
@@ -712,6 +740,13 @@ impl Run<'_, '_> {
                     return Err(Error::invalid(index, "the linked image changed"));
                 }
                 self.project.external.insert(*file, source.clone());
+                Ok(())
+            }
+            Op::UpdateMeta { patch } => {
+                let mut meta = serde_json::to_value(&self.project.meta).expect("meta serializes");
+                json_patch::merge(&mut meta, patch);
+                self.project.meta = serde_json::from_value(meta)
+                    .map_err(|error| Error::invalid(index, error.to_string()))?;
                 Ok(())
             }
         }

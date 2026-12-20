@@ -9,15 +9,18 @@ description: '検出、OCR、画像再構成のモデルを選びます。'
 
 RF-DETR のセグメンテーションモデルである **Koharu Layout HighRes** は、コマ、吹き出し、テキスト、擬音を見つけ、各テキストブロックのマスクと読み順を決めます。[検出と OCR](/ja/how-it-works/detection)を参照してください。
 
-テキスト、擬音、吹き出し、コマのしきい値は、各クラスに必要な確信度を決めます。空欄ならモデル自身の値を使います。しきい値を下げると不確かな領域も残り、誤検出が増えることがあります。代表的なページを何枚か比べてから変更し、そのページで検出をやり直してください。
+**擬音**と**書体判定**は既定でオフです。**擬音**は、効果音にテキストブロックを作ります。**書体判定**は、YuzuMarker.FontDetection で各テキストの書体を読み取り、翻訳はその書体で写植します。オフなら、すべてのテキストが**アンチック**になります。
+
+**詳細設定**の中の**マスクの膨張**は、各テキストのマスクを文字の外へ広げるピクセル数で、空欄なら 3 です。テキストと擬音のしきい値は、それぞれに必要な確信度を決めます。空欄ならモデル自身の値を使い、吹き出しとコマは常にそうです。しきい値を下げると不確かな領域も残り、誤検出が増えることがあります。代表的なページを何枚か比べてから変更し、そのページで検出をやり直してください。
 
 ## OCR
 
-| モデル                                                                           | 読み取り対象                         |
-| -------------------------------------------------------------------------------- | ------------------------------------ |
-| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)         | 日本語のマンガのテキスト             |
-| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                  | 日本語のマンガのテキスト             |
-| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) | 日本語、中国語、韓国語、英語（既定） |
+| モデル                                                                                 | 読み取り対象                             |
+| -------------------------------------------------------------------------------------- | ---------------------------------------- |
+| [Manga OCR AR](https://huggingface.co/muscgab/manga-ocr-ar-experimental)               | 日本語のマンガのテキスト                 |
+| [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr)                        | 日本語のマンガのテキスト                 |
+| [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova)       | 日本語、中国語、韓国語、英語（既定）     |
+| [PaddleOCR-VL 1.8 manga](https://huggingface.co/mayocream/PaddleOCR-VL-1.8-manga-GGUF) | 日本語、韓国語、中国語のマンガのテキスト |
 
 Manga OCR AR のライセンスは CC BY-NC-SA 4.0 のため、選んだ場合は非商用利用に限られます。各モデルのライセンスはモデルカードで確認してください。
 
@@ -33,9 +36,9 @@ Manga OCR AR のライセンスは CC BY-NC-SA 4.0 のため、選んだ場合�
     マンガ向けに追加学習した **LaMa** が既定です。通常の文字消しはここから始めます。
   </Tab>
   <Tab title="生成型">
-    **FLUX.3 Klein** と **Qwen-Image 2.1 Turbo** は stable-diffusion.cpp で動き、**設定 → パイプライン**の**プロンプト**に従います。既定のプロンプトは、すべての文字を消してそれ以外はそのまま残すよう指示します。
+    **FLUX.3 Klein**、**Qwen-Image 2.1 Turbo**、**Qwen-Image 2.1 Uncensored**、**Ideogram 4.6 dev** は stable-diffusion.cpp で動き、**設定 → パイプライン**の**プロンプト**に従います。既定のプロンプトは、すべての文字を消してそれ以外はそのまま残すよう指示します。
 
-    これらはより多くのダウンロード容量、メモリ、時間を必要とします。プロンプトには文字の除去を書き、訳文はテキストレイヤーで組版します。Qwen-Image 2.1 Turbo は Qwen Research License で、研究と評価の目的に限られます。
+    これらはより多くのダウンロード容量、メモリ、時間を必要とします。プロンプトには文字の除去を書き、訳文はテキストレイヤーで組版します。Qwen-Image 2.1 Uncensored は ChatR Labs が Qwen-Image 2.1 を追加学習したモデルで、同社の Turbo LoRA により 8 ステップで動きます。Qwen-Image 2.1 Turbo と Uncensored は Qwen Research License で、研究と評価の目的に限られます。Ideogram 4.6 dev は Ideogram Non-Commercial Model Agreement で、商用利用は年間売上が 100 万米ドル未満の場合に限られます。
 
   </Tab>
 </Tabs>

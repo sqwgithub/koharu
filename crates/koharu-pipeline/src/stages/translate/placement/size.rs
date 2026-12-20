@@ -3,18 +3,25 @@
 //! balloon too narrow for its words, off the page's other balloons and texts.
 //! One its room holds larger still fills its room.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use koharu_renderer::Renderer;
-use koharu_scene::{Direction, Fit, Frame, LanguageIdentifier, LayerId, PathFit, Role, Text};
-use kurbo::{Affine, BezPath, Line, ParamCurve as _, Point, Rect, Shape as _};
+use koharu_scene::{
+    Direction, Fit, Frame, LanguageIdentifier, LayerId, PathFit, Project, Role, Text,
+};
+use kurbo::{BezPath, Line, ParamCurve as _, Point, Rect, Shape as _};
 use rayon::prelude::*;
 
 use super::{Lettering, boxed};
 
-/// The margins a balloon's text may have, in ems, the widest first. Half holds
-/// it 15 to 17% larger than the whole, and less puts letters on the balloon's
-/// border.
-const MARGINS: [f64; 5] = [1.0, 0.875, 0.75, 0.625, 0.5];
+/// The margins a balloon's text may have, in ems, the widest first. Three
+/// quarters keeps a gap from the balloon's border the eye sees; half held a
+/// text 15 to 17% larger but set letters against the border.
+const MARGINS: [f64; 3] = [1.0, 0.875, 0.75];
+/// Of a balloon's text's size, how large a narrower margin lets it draw before
+/// the margin stops narrowing.
+const ROOMY: f64 = 1.15;
 /// The steps a frame widens in, along its lines and across them.
 const ALONG: u32 = 16;
 const ACROSS: u32 = 4;
@@ -31,6 +38,10 @@ const EMPTY: f64 = 0.5;
 /// balloon's border but off it. Half an em held "Leave it to me!" at 24 px in
 /// a balloon its 40 px original filled.
 const EDGE: f64 = 0.125;
+/// Of the larger of two sources' sizes, the least the smaller is for a
+/// balloon's two texts to be set alike: a remark lettered at 19 pixels beside
+/// 23 is set apart, and 24 beside 26 alike.
+const ALIKE: f64 = 0.85;
 
 /// The middle of `values`, the larger of two.
 pub(super) fn median(mut values: Vec<f64>) -> Option<f64> {
@@ -39,13 +50,25 @@ pub(super) fn median(mut values: Vec<f64>) -> Option<f64> {
 }
 
 /// The size of the page `letterings` are on: the median of the largest its
-/// texts' rooms hold in whole words, each measured from its sources' size,
-/// `source`. Page medians agree within a work, where a size over its pages
-/// followed the tightest one.
+/// dialogue's rooms hold in whole words, each measured from its sources' size,
+/// `source`. Its dialogue is its texts in balloons, or every text when none is
+/// in one: a running head's or a title's widened frame holds far more than a
+/// balloon, and two set a page's one balloon text past its balloon at nearly
+/// three times its source's size. Page medians agree within a work, where a
+/// size over its pages followed the tightest one.
 pub(super) fn page(letterings: &[Lettering], source: Option<f64>) -> Result<Option<f64>> {
-    let mut held = letterings
-        .par_iter()
+    let texts: Vec<&Lettering> = (letterings.iter())
         .filter(|lettering| lettering.block.role == Role::Text)
+        .collect();
+    let in_balloons: Vec<&Lettering> = (texts.iter().copied())
+        .filter(|lettering| lettering.balloon.is_some())
+        .collect();
+    let dialogue = match in_balloons.is_empty() {
+        true => texts,
+        false => in_balloons,
+    };
+    let mut held = dialogue
+        .par_iter()
         .map(|lettering| {
             let mut text = lettering.text.clone();
             if let Some(widest) = lettering.widest {
@@ -54,7 +77,7 @@ pub(super) fn page(letterings: &[Lettering], source: Option<f64>) -> Result<Opti
             text.style.chars.size = source.or(text.style.chars.size);
             // A text of no language has no hyphens.
             text.language = LanguageIdentifier::UNKNOWN;
-            drawn(lettering.id, &text)
+            drawn(lettering.project, lettering.id, &text)
         })
         .collect::<Result<Vec<_>>>()?;
     // A text of no characters draws at none.
@@ -81,7 +104,7 @@ pub(super) fn lift(
     let Some(source) = source.filter(|source| *source > size) else {
         return Ok((size, held));
     };
-    if !empty(lettering.id, &at(&lettering.text, size))? {
+    if !empty(lettering.project, lettering.id, &at(&lettering.text, size))? {
         return Ok((size, held));
     }
     let placed = std::mem::replace(&mut lettering.text.frame, given);
@@ -95,7 +118,11 @@ pub(super) fn lift(
         *fit = PathFit::Best;
         *inset = inset.min(EDGE);
     }
-    let fills = drawn(lettering.id, &at(&lettering.text, source))?;
+    let fills = drawn(
+        lettering.project,
+        lettering.id,
+        &at(&lettering.text, source),
+    )?;
     let (frame, start, set, holds) = match fills >= size {
         true => (lettering.text.frame.clone(), fills, source, None),
         false => (placed, size, size, held),
@@ -118,16 +145,16 @@ pub(super) fn lift(
         anchor: *anchor,
         inset: *inset,
     };
-    if start >= 0.999 * source || !empty(lettering.id, &at(&past, start))? {
+    if start >= 0.999 * source || !empty(lettering.project, lettering.id, &at(&past, start))? {
         lettering.text.frame = frame;
         return Ok((set, holds));
     }
     let mut grown = source;
-    if !empty(lettering.id, &at(&past, source))? {
+    if !empty(lettering.project, lettering.id, &at(&past, source))? {
         let (mut low, mut high) = (start, source);
         for _ in 0..8 {
             let middle = (low + high) / 2.0;
-            match empty(lettering.id, &at(&past, middle))? {
+            match empty(lettering.project, lettering.id, &at(&past, middle))? {
                 true => low = middle,
                 false => high = middle,
             }
@@ -136,6 +163,32 @@ pub(super) fn lift(
     }
     lettering.text.frame = past.frame;
     Ok((grown, Some(holds.unwrap_or(start))))
+}
+
+/// Narrows the margin of `lettering`, a balloon's text set at `size` and
+/// filling its room, a step of `MARGINS` at a time, until it draws `ROOMY`
+/// times that size or the margin is the narrowest: one its share holds only
+/// at about the page's size looked small beside texts that grow to fill
+/// roomier balloons.
+pub(super) fn roomier(lettering: &mut Lettering, size: f64) -> Result<()> {
+    let Frame::Path {
+        fit: PathFit::Best,
+        inset,
+        ..
+    } = lettering.text.frame
+    else {
+        return Ok(());
+    };
+    for margin in std::iter::once(inset).chain(MARGINS.into_iter().filter(|m| *m < inset)) {
+        if let Frame::Path { inset, .. } = &mut lettering.text.frame {
+            *inset = margin;
+        }
+        let draws = drawn(lettering.project, lettering.id, &at(&lettering.text, size))?;
+        if draws >= ROOMY * size {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// `text` set at `size`.
@@ -147,11 +200,11 @@ fn at(text: &Text, size: f64) -> Text {
 
 /// Whether `text`, block `id`'s, takes under `EMPTY` of its room's extent
 /// across its lines.
-fn empty(id: LayerId, text: &Text) -> Result<bool> {
+fn empty(project: &Project, id: LayerId, text: &Text) -> Result<bool> {
     let Frame::Path { path, .. } = &text.frame else {
         return Ok(false);
     };
-    let Some(laid) = Renderer::get().layout(id, text)? else {
+    let Some(laid) = Renderer::get().layout(project, id, text)? else {
         return Ok(false);
     };
     let room = BezPath::from(path).bounding_box();
@@ -186,7 +239,7 @@ fn reach(lettering: &mut Lettering, size: f64) -> Result<Option<f64>> {
         text.language = language;
         let mut holds = |room: &Frame| -> Result<f64> {
             text.frame = room.clone();
-            drawn(lettering.id, &text)
+            drawn(lettering.project, lettering.id, &text)
         };
         held = holds(most)?;
         if held < 0.999 * size {
@@ -243,6 +296,7 @@ pub(super) fn clear(
         .zip(&*sizes)
         .map(|(lettering, size)| {
             lines(
+                lettering.project,
                 lettering.id,
                 &at_size(lettering, &lettering.text.frame, *size),
             )
@@ -288,12 +342,14 @@ pub(super) fn clear(
             None => Vec::new(),
         };
         let clear = |lines: &[Rect], sounds: bool| {
-            lines.iter().all(|line| {
-                sheet.contains_rect(*line)
-                    && !others.iter().any(|(other, sound)| {
+            lines.iter().all(|line| match sheet.contains_rect(*line) {
+                true => {
+                    let blocked = others.iter().any(|(other, sound)| {
                         (sounds || !sound) && line.intersect(*other).area() > 0.0
-                    })
-                    && !walls.iter().any(|wall| meets(*line, wall))
+                    }) || walls.iter().any(|wall| meets(*line, wall));
+                    !blocked
+                }
+                false => false,
             })
         };
         if clear(&current[at], true) {
@@ -319,6 +375,7 @@ pub(super) fn clear(
                 };
                 // No larger than it draws, which a lifted text's room holds.
                 let draws = drawn(
+                    lettering.project,
                     lettering.id,
                     &at_size(lettering, &lettering.text.frame, Some(size)),
                 )?;
@@ -326,6 +383,7 @@ pub(super) fn clear(
             }
             (Frame::Box { bounds, anchor, .. }, _, size) => {
                 let fills = drawn(
+                    lettering.project,
                     lettering.id,
                     &at_size(lettering, &lettering.text.frame, size),
                 )?;
@@ -338,7 +396,13 @@ pub(super) fn clear(
             }
             _ => continue,
         };
-        let trial = |size: f64| lines(lettering.id, &at_size(lettering, &frame, Some(size)));
+        let trial = |size: f64| {
+            lines(
+                lettering.project,
+                lettering.id,
+                &at_size(lettering, &frame, Some(size)),
+            )
+        };
         let smallest = trial(least)?;
         // A sound effect lying across another keeps off the rest at least, as
         // a letterer lays one sound effect over another.
@@ -397,6 +461,7 @@ pub(super) fn clear(
             (None, None) => continue,
         }
         current[at] = lines(
+            lettering.project,
             lettering.id,
             &at_size(lettering, &lettering.text.frame, sizes[at]),
         )?;
@@ -404,12 +469,54 @@ pub(super) fn clear(
     Ok(())
 }
 
+/// Sets the texts of a balloon, of `letterings` at `sizes`, whose sources are
+/// set alike at one size, the smallest any of them draws at, as a letterer
+/// sets one speaker's balloon: a short text filling its share grew past the
+/// long one beside it, which the original set alike. A remark its original
+/// set smaller, under `ALIKE` of another's size, stays apart: matched, it held
+/// the balloon's main text at its own narrow share's size. One that would draw
+/// larger stops filling its room.
+pub(super) fn together(letterings: &mut [Lettering], sizes: &mut [Option<f64>]) -> Result<()> {
+    let mut balloons: HashMap<LayerId, Vec<(usize, f64, f64)>> = HashMap::new();
+    for (index, (lettering, size)) in letterings.iter().zip(&*sizes).enumerate() {
+        let (Some(balloon), Role::Text, Some(size), Some(source)) = (
+            lettering.balloon,
+            lettering.block.role,
+            size,
+            lettering.block.source.style.chars.size,
+        ) else {
+            continue;
+        };
+        let draws = drawn(lettering.project, lettering.id, &at(&lettering.text, *size))?;
+        balloons
+            .entry(balloon)
+            .or_default()
+            .push((index, draws, source));
+    }
+    for texts in balloons.values().filter(|texts| texts.len() > 1) {
+        for &(index, draws, source) in texts {
+            let least = (texts.iter())
+                .filter(|(_, _, other)| source.min(*other) >= ALIKE * source.max(*other))
+                .map(|(_, draws, _)| *draws)
+                .fold(f64::MAX, f64::min);
+            if draws > 1.001 * least
+                && let Frame::Path { fit, .. } = &mut letterings[index].text.frame
+                && *fit == PathFit::Best
+            {
+                *fit = PathFit::Shrink;
+                sizes[index] = Some(least);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The boxes of `text`'s lines, block `id`'s, on the page, each grown by an
 /// eighth of the text's size for its outline or the air beside it.
-pub(super) fn lines(id: LayerId, text: &Text) -> Result<Vec<Rect>> {
-    let onto = Affine::from(text.transform);
+pub(super) fn lines(project: &Project, id: LayerId, text: &Text) -> Result<Vec<Rect>> {
+    let onto = text.transform;
     Ok(Renderer::get()
-        .layout(id, text)?
+        .layout(project, id, text)?
         .map_or_else(Vec::new, |laid| {
             let size = laid
                 .runs
@@ -418,7 +525,7 @@ pub(super) fn lines(id: LayerId, text: &Text) -> Result<Vec<Rect>> {
                 .fold(0.0, f64::max);
             laid.lines
                 .iter()
-                .map(|line| onto.transform_rect_bbox(line.inflate(size / 8.0, size / 8.0)))
+                .filter_map(|line| onto.map_rect(line.inflate(size / 8.0, size / 8.0)))
                 .collect()
         }))
 }
@@ -490,8 +597,8 @@ fn rooms(lettering: &Lettering) -> Vec<Frame> {
 }
 
 /// The size `text`, block `id`'s, draws at; 0 when it has no characters.
-pub(super) fn drawn(id: LayerId, text: &Text) -> Result<f64> {
-    let laid = Renderer::get().layout(id, text)?;
+pub(super) fn drawn(project: &Project, id: LayerId, text: &Text) -> Result<f64> {
+    let laid = Renderer::get().layout(project, id, text)?;
     Ok(laid.map_or(0.0, |laid| {
         laid.runs
             .iter()

@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use koharu_runtime::{Awake, keep_awake};
 use koharu_scene::{Content, LayerId, PageId, Project, ProjectId, Session};
 use parking_lot::Mutex;
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
@@ -27,6 +28,7 @@ pub(crate) struct Run {
     pub(super) cancel: CancellationToken,
     pub(super) resume: bool,
     pub(super) glossary_pages: Arc<BTreeSet<PageId>>,
+    _awake: Awake,
 }
 
 pub(super) struct Job {
@@ -187,7 +189,7 @@ impl Plan {
                 page,
                 area,
                 prompt,
-                layer,
+                onto,
             } => {
                 if stages.len() != 1
                     || !matches!(stages.first(), Some(Stage::Recognize | Stage::Inpaint))
@@ -218,7 +220,7 @@ impl Plan {
                     area: Some(Arc::new(AreaWork {
                         area: area.clone(),
                         prompt: prompt.map(str::to_owned),
-                        layer: *layer,
+                        onto: *onto,
                     })),
                 }
             }
@@ -312,6 +314,7 @@ impl Run {
             cancel: CancellationToken::new(),
             resume: plan.resume,
             glossary_pages: Arc::new(glossary_pages),
+            _awake: keep_awake(),
         }
     }
 }
@@ -323,13 +326,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::Area;
+    use crate::{Area, Onto};
 
     /// A project of two pages, the second holding one block, in a folder
     /// removed with it.
     fn project() -> anyhow::Result<(tempfile::TempDir, Session, PageId, LayerId)> {
         let dir = tempfile::tempdir()?;
-        let mut session = Session::create(dir.path().join("test.khr"))?;
+        let mut session =
+            Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())?;
         let ops = [
             json!({"op": "add_page", "index": 0, "size": {"width": 100, "height": 100}}),
             json!({"op": "add_page", "id": "$p", "index": 1, "size": {"width": 100, "height": 100}}),
@@ -380,7 +384,7 @@ mod tests {
                 pixels: vec![255, 0],
             },
             prompt: None,
-            layer: None,
+            onto: Onto::New,
         };
         assert!(Plan::new(&project, &area, &stages(&[Stage::Translate])).is_err());
         assert!(Plan::new(&project, &area, &stages(&[Stage::Inpaint])).is_ok());

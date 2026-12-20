@@ -6,6 +6,7 @@
 //! mask, as Photoshop keeps a Generative Fill result whole under its layer
 //! mask, so painting or hiding the mask shows more of it.
 
+mod align;
 mod flat;
 mod model;
 mod read;
@@ -32,7 +33,7 @@ use self::{
     windows::{Region, Window},
 };
 use super::{AreaWork, Task, action, key};
-use crate::{PipelineConfig, Stage};
+use crate::{Onto, PipelineConfig, Stage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -133,7 +134,7 @@ pub(crate) async fn inpaint(
     let model = config.inpainter.model;
     // An area's own prompt names its layer, as Photoshop names a Generative
     // Fill's layer after its prompt.
-    let layer = area.as_ref().and_then(|area| area.layer);
+    let onto = area.as_ref().map_or(Onto::New, |area| area.onto);
     let own = area.and_then(|area| area.prompt.clone());
     let name = own.clone().unwrap_or_default();
     let prompt = own.unwrap_or_else(|| config.inpainter.prompt.clone());
@@ -162,7 +163,7 @@ pub(crate) async fn inpaint(
     let made = action("c2pa.created", &model.to_string(), parameters);
     member
         .apply(Stage::Inpaint, move |session| {
-            write::ops(session, page, work, layer, &made, &name, &global)
+            write::ops(session, page, work, onto, &made, &name, &global)
         })
         .await
 }

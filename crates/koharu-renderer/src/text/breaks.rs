@@ -1,7 +1,7 @@
 //! Where lines may break: Unicode line breaking, with Chinese words kept
-//! whole, Korean broken between words, words at hyphenation points, and a
-//! drawn-out sound in its run of one letter; and the text between two breaks
-//! measured from its glyphs.
+//! whole, Vietnamese ones together where they can be, Korean broken between
+//! words, words at hyphenation points, and a drawn-out sound in its run of
+//! one letter; and the text between two breaks measured from its glyphs.
 
 use std::{ops::Range, sync::LazyLock};
 
@@ -16,7 +16,7 @@ use icu_segmenter::{
 };
 use jieba_rs::Jieba;
 
-use super::{itemize::Orientation, ruby::Ruby, shape::ShapedText};
+use super::{emphasis, itemize::Orientation, ruby::Ruby, shape::ShapedText};
 
 static JIEBA: LazyLock<Jieba> = LazyLock::new(Jieba::new);
 
@@ -30,6 +30,15 @@ pub(crate) fn preload_dictionary() {
 const HYPHENATION_KEEPS: usize = 2;
 /// What a mandatory break ends with, which belongs to no line.
 pub(super) const LINE_ENDS: [char; 5] = ['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}'];
+/// How far apart the default tab stops stand along a line, in ems of the
+/// tab's size, measured from where the line starts.
+pub(super) const TAB: f32 = 4.0;
+
+/// The first tab stop past `at` along a line, the stops `every` apart from
+/// its start.
+pub(super) fn next_stop(at: f32, every: f32) -> f32 {
+    (at / every).floor() * every + every
+}
 
 /// Where lines may break: between words, then also at each word's middle
 /// hyphenation point, so no word takes two hyphens, then at all of them.
@@ -68,15 +77,25 @@ pub(super) struct Segment {
     pub advance: f32,
     /// Trailing white space, which hangs past a line's end.
     pub trailing: f32,
+    /// A tab it ends with: its glyph's advance, which the way to the next
+    /// tab stop takes the place of, and how far apart the stops are.
+    pub tab: Option<(f32, f32)>,
     /// The hyphen drawn when a line ends after a `Hyphen` break.
     pub hyphen: f32,
     pub after: Break,
     /// It ends with punctuation, the best place for a break.
     pub punctuation: bool,
+    /// It ends inside a word, between two of its syllables, where a line had
+    /// better not break: Vietnamese spaces every syllable.
+    pub inside_word: bool,
     /// Its largest span's size.
     pub size: f32,
-    /// How far its ruby reaches above its line's centre; 0 without any.
-    pub ruby: f32,
+    /// How far its ruby and emphasis marks reach above its line's centre,
+    /// or right of a column's; 0 without any.
+    pub rise: f32,
+    /// How far its emphasis marks reach below its line's centre; 0 without
+    /// any.
+    pub sink: f32,
 }
 
 /// A piece of text between break opportunities: its range, without a line
@@ -131,9 +150,21 @@ fn opportunities(text: &str, breaking: Breaking, lang: Option<Lang>) -> Vec<Cut>
             .collect(),
         false => Vec::new(),
     };
-    let offsets: Vec<usize> = LineSegmenter::new_auto(options)
+    // Unicode 17's rules, whose LB19a lets a line break before an opening
+    // quotation mark and after a closing one between East Asian characters,
+    // as Chinese sets “” as brackets; `new_auto`'s Unicode 15.1 data breaks on
+    // neither side of one, so 位于“霍尔”中心地带 had run on as one piece down
+    // and past its column. The LSTM data breaks Thai, Khmer, and Myanmar, as
+    // `new_auto` does.
+    let mut segmenter = LineSegmenter::new_17_for_non_complex_scripts(options);
+    segmenter.load_lstm();
+    // A middle dot never starts a line, as CLREQ and JLREQ keep it, but
+    // Unicode leaves U+00B7 ambiguous, which broke a translated name before
+    // the dot between its parts.
+    let offsets: Vec<usize> = segmenter
         .segment_str(text)
         .filter(|&at| mandatory(at) || !words.iter().any(|w| at > w.start && at < w.end))
+        .filter(|&at| at == 0 || mandatory(at) || !text[at..].starts_with('\u{B7}'))
         .collect();
     let mut pieces = Vec::new();
     for pair in offsets.windows(2) {
@@ -250,6 +281,11 @@ pub(super) fn segments(shaped: &ShapedText, breaking: Breaking) -> Vec<Segment> 
     for value in &mut advances {
         (*value, sum) = (sum, sum + *value);
     }
+    // Vietnamese words, whose syllables a line had better not break between.
+    let words = match styled.vietnamese {
+        true => vi_tokenizer::tokenize(&styled.text),
+        false => Vec::new(),
+    };
     // A cut inside a cluster, such as a ligature, inside an upright group, or
     // under a ruby joins the next piece.
     let mut segments = Vec::new();
@@ -257,7 +293,10 @@ pub(super) fn segments(shaped: &ShapedText, breaking: Breaking) -> Vec<Segment> 
     for (range, next, after) in opportunities(&styled.text, breaking, styled.hyphenation) {
         let start = joined.take().unwrap_or(range.start);
         if matches!(after, Break::Mandatory | Break::End) || breakable[next] {
-            segments.push(measure(shaped, &advances, start..range.end, after));
+            let inside_word = after == Break::Normal
+                && (words.iter()).any(|word| next > word.start && next < word.end);
+            let segment = measure(shaped, &advances, start..range.end, after, inside_word);
+            segments.push(segment);
         } else {
             joined = Some(start);
         }
@@ -266,7 +305,13 @@ pub(super) fn segments(shaped: &ShapedText, breaking: Breaking) -> Vec<Segment> 
 }
 
 /// The segment `range` makes, measured by `advances`.
-fn measure(shaped: &ShapedText, advances: &[f64], range: Range<usize>, after: Break) -> Segment {
+fn measure(
+    shaped: &ShapedText,
+    advances: &[f64],
+    range: Range<usize>,
+    after: Break,
+    inside_word: bool,
+) -> Segment {
     let styled = shaped.styled;
     let advance = |range: Range<usize>| (advances[range.end] - advances[range.start]) as f32;
     let visible_end = range.start + styled.text[range.clone()].trim_end().len();
@@ -284,24 +329,49 @@ fn measure(shaped: &ShapedText, advances: &[f64], range: Range<usize>, after: Br
         // An empty paragraph has no runs, and keeps its span's leading, as
         // Photoshop's does.
         .unwrap_or_else(|| styled.spans[styled.span_at(range.start)].size);
-    let ruby = styled
+    let mut rise = styled
         .ruby
         .iter()
         .filter(|ruby| ruby.base.start < range.end && range.start < ruby.base.end)
         .map(Ruby::rise)
         .fold(0.0, f32::max);
+    let mut sink = 0.0;
+    for mark in &shaped.marks {
+        let bases = mark
+            .bases
+            .iter()
+            .filter(|base| base.start < range.end && range.start < base.end);
+        for base in bases {
+            let reach = mark.near(styled, base) + mark.size();
+            match emphasis::under(styled) {
+                true => sink = f32::max(sink, reach),
+                false => rise = rise.max(reach),
+            }
+        }
+    }
+    // A line breaks after a tab, so one ends its piece.
+    let tab = styled.text[range.clone()].ends_with('\t').then(|| {
+        let at = range.end - 1;
+        (
+            advance(at..range.end),
+            styled.spans[styled.span_at(at)].size * TAB,
+        )
+    });
     Segment {
         visible_end,
         advance: advance(range.clone()),
         trailing: advance(visible_end..range.end),
+        tab,
         hyphen: match after {
             Break::Hyphen => shaped.hyphen(styled.span_at(range.end.saturating_sub(1))),
             _ => 0.0,
         },
         after,
         punctuation,
+        inside_word,
         size,
-        ruby,
+        rise,
+        sink,
         range,
     }
 }
@@ -314,6 +384,7 @@ mod tests {
     use crate::{
         fonts::Library,
         text::{
+            lines,
             shape::shape_run,
             style::{Span, Styled},
         },
@@ -340,6 +411,8 @@ mod tests {
                 size: 16.0,
                 fill: Color::BLACK,
                 stroke: None,
+                orientation: koharu_scene::Orientation::Mixed,
+                tracking: 0.0,
             }],
             vertical: false,
             upright_latin: false,
@@ -347,8 +420,10 @@ mod tests {
             line_height: 1.2,
             hyphenation: None,
             chinese: false,
+            vietnamese: false,
             frame: Frame::Point,
             ruby: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -377,6 +452,22 @@ mod tests {
             vec![
                 "\u{5357}\u{4eac}\u{5e02}",
                 "\u{957f}\u{6c5f}\u{5927}\u{6865}",
+            ]
+        );
+    }
+
+    #[test]
+    fn chinese_breaks_before_an_opening_quote_and_after_a_closing_one() {
+        // 位于“霍尔”中心地带, a translation on page 36 of a volume, whose
+        // column ran past its box when it broke nowhere around the quotes.
+        let text =
+            "\u{4f4d}\u{4e8e}\u{201c}\u{970d}\u{5c14}\u{201d}\u{4e2d}\u{5fc3}\u{5730}\u{5e26}";
+        assert_eq!(
+            pieces(text, Breaking::Words),
+            vec![
+                "\u{4f4d}\u{4e8e}",
+                "\u{201c}\u{970d}\u{5c14}\u{201d}",
+                "\u{4e2d}\u{5fc3}\u{5730}\u{5e26}",
             ]
         );
     }
@@ -425,6 +516,25 @@ mod tests {
             .map(|(range, ..)| &text[range])
             .collect();
         assert_eq!(unknown, ["Gwaa", "aaah! ", "Hmmm"]);
+    }
+
+    /// A tab ends its piece, and the line goes on from the next stop, 4 ems
+    /// apart; a line it ends hangs it, as other white space.
+    #[test]
+    fn a_tab_takes_the_line_to_the_next_stop() -> anyhow::Result<()> {
+        let styled = styled("ab\tcd");
+        let shaped = ShapedText::new(&styled)?;
+        let segments = segments(&shaped, Breaking::Words);
+        let [first, second] = &segments[..] else {
+            panic!("two pieces: {segments:?}");
+        };
+        assert!(first.tab.is_some());
+        // 16-pixel text stops every 64 pixels.
+        let both = lines::length(&segments, 0..2, 1.0);
+        assert!((both - (64.0 + second.advance)).abs() < 1e-3, "{both}");
+        let alone = lines::length(&segments, 0..1, 1.0);
+        assert!((alone - (first.advance - first.trailing)).abs() < 1e-3);
+        Ok(())
     }
 
     #[test]

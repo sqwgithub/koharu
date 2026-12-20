@@ -7,6 +7,8 @@ use kurbo::TranslateScale;
 use serde::Serialize;
 use specta::Type;
 
+use crate::Tool;
+
 /// What a gesture did, for the host to act on.
 #[derive(Clone, Debug)]
 pub enum Effect {
@@ -15,19 +17,27 @@ pub enum Effect {
     Edit(Edit),
     Selection(Vec<LayerId>),
     Camera(TranslateScale),
+    /// The view's turn the rotate view tool asks for, in radians clockwise,
+    /// which the canvas applies as it does a camera.
+    Turn(f64),
     /// The colour picked, opaque.
     Color(Rgba),
     /// An area to run inpainting on, its pixels and their 8-bit coverage, and
-    /// the raster or clean-up the result goes onto.
+    /// the raster or clean-up the result goes onto, or with none selected,
+    /// the layers that show there.
     Inpaint {
         page: PageId,
-        layer: LayerId,
+        layer: Option<LayerId>,
         rect: koharu_scene::Rect,
         mask: Vec<u8>,
     },
     /// The brush diameter Alt and the wheel ask for, in page pixels; the
     /// host owns the brush, and sets it with `Canvas::set_brush`.
     BrushDiameter(f64),
+    /// The tool the canvas picked, as a double click on a text with the
+    /// select tool picks the type tool; the host shows it, and setting it
+    /// back with `Canvas::set_tool` changes nothing.
+    Tool(Tool),
     Notice(Notice),
     /// Text for the host's clipboard, copied or cut while typing.
     Copy(String),
@@ -40,5 +50,9 @@ pub enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum Notice {
+    /// With no layer selected, the eraser found nothing over the scan to take
+    /// away.
     EraserNeedsRaster,
+    /// The clone stamp has no source until an Alt-click sets one.
+    CloneNeedsSource,
 }

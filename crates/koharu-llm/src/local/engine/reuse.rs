@@ -82,7 +82,7 @@ impl Engine<'_> {
     /// window they end in. Cutting back doesn't say: a sliding-window cache
     /// drops positions as its window passes them.
     fn holds_window(&self, id: i32, common: usize) -> bool {
-        let start = (common as i32 - self.window).max(0);
+        let start = common.saturating_sub(self.window as usize) as i32;
         self.window == 0 || (0..=start).contains(&self.context.kv_cache_seq_pos_min(id))
     }
 
@@ -134,7 +134,8 @@ impl Engine<'_> {
         // Before any image too: a page's turn shows it after the history,
         // which the next turn shares.
         let partial = self.recurrent || self.window > 0;
-        if !(partial && mark > start && mark >= MIN_SHARED) {
+        let worth_saving = partial && mark > start && mark >= MIN_SHARED;
+        if !worth_saving {
             return Ok(Some(start));
         }
         if !self.feed(job, id, head, start..mark, false)? {

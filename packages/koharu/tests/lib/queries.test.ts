@@ -34,7 +34,7 @@ describe('useSavePreferences', () => {
   const preferences = (font: string): Preferences => ({
     pipeline: {},
     output: {},
-    renderer: { font_families: [font] },
+    renderer: { styles: { antique: { Latn: { family: font } } } },
     agent: {},
     providers: {},
   })

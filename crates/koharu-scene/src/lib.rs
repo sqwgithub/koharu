@@ -10,6 +10,7 @@ mod glossary;
 mod ids;
 mod kinds;
 mod layer;
+mod migrations;
 mod project;
 mod query;
 mod session;
@@ -28,13 +29,13 @@ pub use glossary::{
     GlossaryEntry, GlossaryKind, JAPANESE_HONORIFICS, SourceLine, TermIssue, TermLocation,
     TextSuggestion, TranslationUncertainty, japanese_address, matching_terms, valid_glossary,
 };
-pub use icu_locale_core::LanguageIdentifier;
+pub use icu_locale_core::{LanguageIdentifier, subtags::Script};
 pub use ids::{Hash, LayerId, PageId, ProjectId, Ref, Revision, Uuid};
 pub use kinds::*;
 pub use layer::{Attributes, Layer, NewLayer, PixelFormat};
-pub use project::{Background, Page, Project, locked_inside};
-pub use query::{Answer, PageSummary, ProjectAnswer, Query};
+pub use project::{Background, Meta, Page, Project, locked_inside};
+pub use query::{Answer, PageSummary, PlainText, ProjectAnswer, Query};
 pub use session::{EXTENSION, Session};
-pub use text::{CharStyle, RichText, Span, Text, TextStyle};
+pub use text::{CharStyle, Emphasis, Face, Kernel, Orientation, RichText, Span, Text, TextStyle};
 pub use tiles::{Tile, Tiles};
 pub use values::*;
